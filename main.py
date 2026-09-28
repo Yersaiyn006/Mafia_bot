@@ -5,6 +5,7 @@ import os
 import random
 from pathlib import Path
 
+
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command
 from aiogram.types import (
@@ -17,6 +18,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 from dotenv import load_dotenv
 from aiohttp import web
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
+from database import init_db, close_db, get_pool, create_tables
 
 
 # =========================================================
@@ -812,40 +814,109 @@ def role_description(role, lang="ru"):
 # ЭКОНОМИКА / ПРОФИЛЬ ИГРОКА
 # =========================================================
 
-USERS_FILE = Path(__file__).parent / "users_data.json"
+users = {}
 
 
-def load_users():
+async def load_users_from_db():
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT telegram_id, name, money, diamonds, protection,
+                   documents, active_role, language
+            FROM users
+            """
+        )
 
-    if not USERS_FILE.exists():
-        return {}
+    users.clear()
+    for row in rows:
+        users[row["telegram_id"]] = {
+            "name": row["name"],
+            "money": row["money"],
+            "diamonds": row["diamonds"],
+            "protection": row["protection"],
+            "documents": row["documents"],
+            "active_role": int(row["active_role"] or 0),
+            "language": row["language"],
+        }
 
-    try:
-        with open(USERS_FILE, "r", encoding="utf-8") as f:
-            raw = json.load(f)
-        return {int(uid): data for uid, data in raw.items()}
-    except Exception:
-        return {}
+    print(f"✅ Загружено пользователей из PostgreSQL: {len(users)}")
 
 
-users = load_users()
+async def save_user(user_id):
+    user = users.get(user_id)
+    if not user:
+        return
 
-
-def save_users():
-
-    try:
-        with open(USERS_FILE, "w", encoding="utf-8") as f:
-            json.dump(
-                {str(uid): data for uid, data in users.items()},
-                f,
-                ensure_ascii=False,
-                indent=2,
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO users (
+                telegram_id, name, money, diamonds, protection,
+                documents, active_role, language
             )
-    except Exception:
-        pass
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            ON CONFLICT (telegram_id) DO UPDATE SET
+                name = EXCLUDED.name,
+                money = EXCLUDED.money,
+                diamonds = EXCLUDED.diamonds,
+                protection = EXCLUDED.protection,
+                documents = EXCLUDED.documents,
+                active_role = EXCLUDED.active_role,
+                language = EXCLUDED.language,
+                updated_at = NOW()
+            """,
+            user_id,
+            user.get("name", ""),
+            int(user.get("money", 0)),
+            int(user.get("diamonds", 0)),
+            int(user.get("protection", 0)),
+            int(user.get("documents", 0)),
+            str(user.get("active_role", 0)),
+            user.get("language", "kk"),
+        )
+
+
+async def save_users():
+    """Сохраняет текущее состояние всех пользователей в PostgreSQL."""
+    if not users:
+        return
+
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            for user_id, user in users.items():
+                await conn.execute(
+                    """
+                    INSERT INTO users (
+                        telegram_id, name, money, diamonds, protection,
+                        documents, active_role, language
+                    )
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                    ON CONFLICT (telegram_id) DO UPDATE SET
+                        name = EXCLUDED.name,
+                        money = EXCLUDED.money,
+                        diamonds = EXCLUDED.diamonds,
+                        protection = EXCLUDED.protection,
+                        documents = EXCLUDED.documents,
+                        active_role = EXCLUDED.active_role,
+                        language = EXCLUDED.language,
+                        updated_at = NOW()
+                    """,
+                    user_id,
+                    user.get("name", ""),
+                    int(user.get("money", 0)),
+                    int(user.get("diamonds", 0)),
+                    int(user.get("protection", 0)),
+                    int(user.get("documents", 0)),
+                    str(user.get("active_role", 0)),
+                    user.get("language", "kk"),
+                )
 
 
 def get_user(user_id, name=None):
+    created_or_changed = False
 
     if user_id not in users:
         users[user_id] = {
@@ -857,10 +928,18 @@ def get_user(user_id, name=None):
             "active_role": 1,
             "language": "kk",
         }
-        save_users()
+        created_or_changed = True
     elif name and users[user_id].get("name") != name:
         users[user_id]["name"] = name
-        save_users()
+        created_or_changed = True
+
+    # get_user используется во многих синхронных helper-функциях.
+    # Поэтому сохраняем создание/смену имени фоново, не меняя механику бота.
+    if created_or_changed:
+        try:
+            asyncio.get_running_loop().create_task(save_user(user_id))
+        except RuntimeError:
+            pass
 
     return users[user_id]
 
@@ -1286,7 +1365,7 @@ async def menu_language_set(callback: CallbackQuery):
         return
 
     profile["language"] = code
-    save_users()
+    await save_users()
 
     # Сразу отвечаем на выбранном языке и мгновенно перерисовываем
     # главное меню в новом языке — без дополнительных нажатий.
@@ -1418,7 +1497,7 @@ async def shop_buy(callback: CallbackQuery):
     profile[item["currency"]] -= item["cost"]
     profile[item["stat"]] += 1
 
-    save_users()
+    await save_users()
 
     await callback.answer(
         t(user_id, "bought", item=t(user_id, item["name_key"]))
@@ -1560,7 +1639,7 @@ async def successful_payment_handler(message: Message):
     elif kind == "money":
         profile["money"] += amount
 
-    save_users()
+    await save_users()
 
     await message.answer(
         profile_text(user_id),
@@ -1613,7 +1692,7 @@ async def start_real_game(chat_id):
 
         profile["active_role"] -= 1
 
-    save_users()
+    await save_users()
 
     game["started"] = True
     game["phase"] = "starting"
@@ -2158,7 +2237,7 @@ async def resolve_night(chat_id):
         if not saved and target_profile.get("protection", 0) > 0:
 
             target_profile["protection"] -= 1
-            save_users()
+            await save_users()
             saved = True
 
             try:
@@ -2231,7 +2310,7 @@ async def resolve_night(chat_id):
             and target_profile.get("documents", 0) > 0
         ):
             target_profile["documents"] -= 1
-            save_users()
+            await save_users()
             result = "🟢 НЕ МАФИЯ"
 
             try:
@@ -2873,7 +2952,7 @@ async def game_over(chat_id, title, description, winner_side=None):
         else:
             profile["money"] += 10
 
-    save_users()
+    await save_users()
 
     await bot.send_message(chat_id, text)
 
@@ -2913,25 +2992,26 @@ async def status_command(message: Message):
 
 
 # =========================================================
-# MAIN / RENDER WEBHOOK
+# MAIN / LOCAL POLLING + RENDER WEBHOOK
 # =========================================================
 
 WEB_SERVER_HOST = "0.0.0.0"
 WEB_SERVER_PORT = int(os.getenv("PORT", "10000"))
 WEBHOOK_PATH = "/telegram-webhook"
 
-# Render automatically provides the public HTTPS URL of a Web Service.
-# Locally you can set BASE_WEBHOOK_URL manually if you want to test the webhook.
+# On Render this variable is provided automatically.
+# If it is empty, the bot starts locally using long polling.
 BASE_WEBHOOK_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
-
-# Optional secret. If it is not set in Render, a random one is generated
-# for the current process and applied when the webhook is registered.
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET") or os.urandom(24).hex()
 
 
-async def on_startup(app: web.Application):
-    """Initialize the bot and register Telegram webhook."""
+async def initialize_bot():
+    """Initialize PostgreSQL and common bot state."""
     global BOT_USERNAME
+
+    await init_db()
+    await create_tables()
+    await load_users_from_db()
 
     bot_info = await bot.get_me()
     BOT_USERNAME = bot_info.username
@@ -2955,11 +3035,35 @@ async def on_startup(app: web.Application):
         f"Voting: {VOTING_TIME}s"
     )
 
-    if not BASE_WEBHOOK_URL:
-        raise RuntimeError(
-            "RENDER_EXTERNAL_URL не найден. "
-            "На Render запускайте приложение как Web Service."
-        )
+
+async def close_resources():
+    """Safely close PostgreSQL and Telegram HTTP session."""
+    try:
+        await close_db()
+    finally:
+        await bot.session.close()
+
+
+async def run_local():
+    """Run the bot locally via long polling."""
+    try:
+        await initialize_bot()
+
+        # A bot cannot use webhook and polling at the same time.
+        # Remove the Render webhook before starting locally.
+        await bot.delete_webhook(drop_pending_updates=False)
+
+        print("Mode: LOCAL POLLING")
+        print("================================")
+
+        await dp.start_polling(bot)
+    finally:
+        await close_resources()
+
+
+async def on_startup(app: web.Application):
+    """Initialize the bot and register Telegram webhook on Render."""
+    await initialize_bot()
 
     webhook_url = f"{BASE_WEBHOOK_URL}{WEBHOOK_PATH}"
 
@@ -2969,16 +3073,14 @@ async def on_startup(app: web.Application):
         drop_pending_updates=False,
     )
 
+    print("Mode: RENDER WEBHOOK")
     print(f"Webhook: {webhook_url}")
     print("================================")
 
 
 async def on_shutdown(app: web.Application):
-    """Remove webhook and close the bot session on shutdown."""
-    try:
-        await bot.delete_webhook(drop_pending_updates=False)
-    finally:
-        await bot.session.close()
+    """Close resources when the Render web service stops."""
+    await close_resources()
 
 
 async def health(request: web.Request):
@@ -3009,8 +3111,11 @@ def create_app() -> web.Application:
 
 
 if __name__ == "__main__":
-    web.run_app(
-        create_app(),
-        host=WEB_SERVER_HOST,
-        port=WEB_SERVER_PORT,
-    )
+    if BASE_WEBHOOK_URL:
+        web.run_app(
+            create_app(),
+            host=WEB_SERVER_HOST,
+            port=WEB_SERVER_PORT,
+        )
+    else:
+        asyncio.run(run_local())
