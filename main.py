@@ -13,6 +13,9 @@ from aiogram.types import (
     CallbackQuery,
     LabeledPrice,
     PreCheckoutQuery,
+    BotCommand,
+    BotCommandScopeDefault,
+    BotCommandScopeAllGroupChats,
 )
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from dotenv import load_dotenv
@@ -68,18 +71,18 @@ ROLE_KAMIKAZE = "kamikaze"
 ROLE_JOURNALIST = "journalist"
 
 ROLE_NAMES = {
-    ROLE_TOWNIE: "🧑 Мирный житель",
-    ROLE_DON: "🎩 Дон",
-    ROLE_MAFIA: "🔫 Мафия",
+    ROLE_TOWNIE: "👱 Мирный житель",
+    ROLE_DON: "🤵 Дон",
+    ROLE_MAFIA: "👱 Мафия",
     ROLE_DETECTIVE: "🕵️ Детектив",
     ROLE_SERGEANT: "👮 Сержант",
     ROLE_DOCTOR: "👨‍⚕️ Доктор",
     ROLE_MANIAC: "🔪 Маньяк",
-    ROLE_HOOKER: "💃 Путана",
+    ROLE_HOOKER: "💃 Любовница",
     ROLE_LAWYER: "👨‍⚖️ Адвокат",
-    ROLE_SUICIDE: "🥀 Самоубийца",
-    ROLE_HOBO: "🧥 Бомж",
-    ROLE_LUCKY: "🍀 Счастливчик",
+    ROLE_SUICIDE: "🤦 Самоубийца",
+    ROLE_HOBO: "🧟 Бомж",
+    ROLE_LUCKY: "🤞 Счастливчик",
     ROLE_KAMIKAZE: "💣 Камикадзе",
     ROLE_JOURNALIST: "📰 Журналист",
 }
@@ -766,18 +769,18 @@ ROLE_NAMES_EN = {
 }
 
 ROLE_NAMES_KK = {
-    ROLE_TOWNIE: "🧑 Бейбіт тұрғын",
-    ROLE_DON: "🎩 Дон",
-    ROLE_MAFIA: "🔫 Мафия",
+    ROLE_TOWNIE: "👱 Тату тұрғын",
+    ROLE_DON: "🤵 Дон",
+    ROLE_MAFIA: "👱 Мафия",
     ROLE_DETECTIVE: "🕵️ Детектив",
     ROLE_SERGEANT: "👮 Сержант",
     ROLE_DOCTOR: "👨‍⚕️ Дәрігер",
     ROLE_MANIAC: "🔪 Маньяк",
-    ROLE_HOOKER: "💃 Путана",
+    ROLE_HOOKER: "💃 Көңілдес",
     ROLE_LAWYER: "👨‍⚖️ Адвокат",
-    ROLE_SUICIDE: "🥀 Суицидник",
-    ROLE_HOBO: "🧥 Үйсіз",
-    ROLE_LUCKY: "🍀 Бақытты",
+    ROLE_SUICIDE: "🤦 Суицид",
+    ROLE_HOBO: "🧟 Бомж",
+    ROLE_LUCKY: "🤞 Жолы болғыш",
     ROLE_KAMIKAZE: "💣 Камикадзе",
     ROLE_JOURNALIST: "📰 Журналист",
 }
@@ -1305,20 +1308,39 @@ def money_keyboard(user_id):
     return builder.as_markup()
 
 
-def roles_text(user_id):
+ROLE_CAROUSEL = [
+    ROLE_TOWNIE, ROLE_DON, ROLE_MAFIA, ROLE_DETECTIVE,
+    ROLE_SERGEANT, ROLE_DOCTOR, ROLE_MANIAC, ROLE_HOOKER,
+    ROLE_LAWYER, ROLE_SUICIDE, ROLE_HOBO, ROLE_LUCKY,
+    ROLE_KAMIKAZE, ROLE_JOURNALIST,
+]
 
+
+def role_card_text(user_id, index):
     lang = get_lang(user_id)
+    index %= len(ROLE_CAROUSEL)
+    role = ROLE_CAROUSEL[index]
+    return (
+        f"{t(user_id, 'roles_title')}\n\n"
+        f"<b>{role_name(role, lang)}</b>\n\n"
+        f"{role_description(role, lang)}\n\n"
+        f"<i>{index + 1} / {len(ROLE_CAROUSEL)}</i>"
+    )
 
-    text = t(user_id, "roles_title") + "\n\n"
 
-    for role in ROLE_NAMES.keys():
+def roles_carousel_keyboard(user_id, index):
+    builder = InlineKeyboardBuilder()
+    total = len(ROLE_CAROUSEL)
+    builder.button(text="◀️", callback_data=f"roles:page:{(index - 1) % total}")
+    builder.button(text="▶️", callback_data=f"roles:page:{(index + 1) % total}")
+    builder.button(text=t(user_id, "btn_back"), callback_data="menu:back_main")
+    builder.adjust(2, 1)
+    return builder.as_markup()
 
-        name = role_name(role, lang)
-        description = role_description(role, lang)
 
-        text += f"{name}\n{description}\n\n"
-
-    return text.strip()
+def roles_text(user_id):
+    # Kept for compatibility with older calls.
+    return role_card_text(user_id, 0)
 
 
 # ---------------------------------------------------------
@@ -1395,19 +1417,34 @@ async def menu_profile(callback: CallbackQuery):
 
 @dp.callback_query(lambda c: c.data == "menu:roles")
 async def menu_roles(callback: CallbackQuery):
-
     user_id = callback.from_user.id
     get_user(user_id, callback.from_user.full_name)
-
-    builder = InlineKeyboardBuilder()
-    builder.button(text=t(user_id, "btn_back"), callback_data="menu:back_main")
-
     await safe_edit_message(
         callback.message,
-        roles_text(user_id),
-        builder.as_markup(),
+        role_card_text(user_id, 0),
+        roles_carousel_keyboard(user_id, 0),
+        parse_mode="HTML",
     )
     await callback.answer()
+
+
+@dp.callback_query(lambda c: c.data and c.data.startswith("roles:page:"))
+async def menu_roles_page(callback: CallbackQuery):
+    user_id = callback.from_user.id
+    get_user(user_id, callback.from_user.full_name)
+    try:
+        index = int(callback.data.rsplit(":", 1)[1]) % len(ROLE_CAROUSEL)
+    except (ValueError, IndexError):
+        index = 0
+    await safe_edit_message(
+        callback.message,
+        role_card_text(user_id, index),
+        roles_carousel_keyboard(user_id, index),
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
 
 
 @dp.callback_query(lambda c: c.data == "menu:join_chat")
@@ -1644,6 +1681,53 @@ async def successful_payment_handler(message: Message):
     await message.answer(
         profile_text(user_id),
         reply_markup=profile_keyboard(user_id),
+        parse_mode="HTML",
+    )
+
+
+# =========================================================
+# TRUE-MAFIA-LIKE GROUP PRESENTATION
+# =========================================================
+
+def alive_roster_text(game):
+    lines = ["<b>Тірі ойыншылар:</b>"]
+    for i, (pid, player) in enumerate(
+        [(pid, p) for pid, p in game["players"].items() if p["alive"]], 1
+    ):
+        lines.append(f"{i}. {mention(pid, player['name'])}")
+    return "\n".join(lines)
+
+
+def role_summary_text(game):
+    counts = {}
+    for p in alive_players(game):
+        label = ROLE_NAMES_KK.get(p["role"], ROLE_NAMES.get(p["role"], p["role"]))
+        counts[label] = counts.get(label, 0) + 1
+    return ", ".join(f"{name} - {count}" for name, count in counts.items())
+
+
+async def send_alive_roster(chat_id, game, seconds=None):
+    text = alive_roster_text(game)
+    if seconds is not None:
+        text += f"\n\n<b>Ұйықтауға {seconds} секунд қалды</b>"
+    await bot.send_message(chat_id, text, parse_mode="HTML")
+
+
+async def send_night_banner(chat_id, game):
+    await bot.send_message(
+        chat_id,
+        "🌃 <b>Түн болды</b>\n"
+        "Далаға тек ең батыл және қорықпайтын адамдар шығады. "
+        "Күндіз олардың тірісін санаймыз...",
+        parse_mode="HTML",
+    )
+
+
+async def send_morning_banner(chat_id, game):
+    await bot.send_message(
+        chat_id,
+        f"🌇 <b>{game['day'] + 1}-ші күн</b>\n"
+        "Күн шығып, өткен түнде төгілген қанды қатырады...",
         parse_mode="HTML",
     )
 
@@ -1913,12 +1997,8 @@ async def night_phase(chat_id):
         "journalist": {},
     }
 
-    await bot.send_message(
-        chat_id,
-        f"🌙 НОЧЬ {game['day'] + 1}\n\n"
-        f"⏱️ У вас {NIGHT_TIME} секунд.\n\n"
-        "📩 Все необходимые действия приходят в личные сообщения."
-    )
+    await send_night_banner(chat_id, game)
+    await send_alive_roster(chat_id, game, NIGHT_TIME)
 
     for action in NIGHT_ACTION_ORDER:
 
@@ -1983,11 +2063,16 @@ async def night_action(callback: CallbackQuery):
     game_chat_id = None
     game = None
 
-    for chat_id, current_game in games.items():
-        if user_id in current_game["players"]:
-            game_chat_id = chat_id
-            game = current_game
-            break
+    callback_chat_id = callback.message.chat.id if callback.message else None
+    if callback_chat_id in games and user_id in games[callback_chat_id]["players"]:
+        game_chat_id = callback_chat_id
+        game = games[callback_chat_id]
+    else:
+        for chat_id, current_game in games.items():
+            if user_id in current_game["players"]:
+                game_chat_id = chat_id
+                game = current_game
+                break
 
     if game is None:
         await callback.answer("❌ Игра не найдена.", show_alert=True)
@@ -2405,44 +2490,52 @@ async def resolve_night(chat_id):
 # =========================================================
 
 async def morning_phase(chat_id):
-
     if chat_id not in games:
         return
 
     game = games[chat_id]
-
-    game["day"] += 1
     game["phase"] = "morning"
+
+    await send_morning_banner(chat_id, game)
+    game["day"] += 1
 
     deaths = game.get("night_deaths") or []
 
     if deaths:
-
-        text = "☀️ НАСТУПИЛО УТРО\n\n💀 Этой ночью погибли:\n\n"
-
         for player in deaths:
-            text += f"{player['name']} — {ROLE_NAMES[player['role']]}\n"
-
+            role = player["role"]
+            role_label = ROLE_NAMES_KK.get(role, ROLE_NAMES.get(role, role))
+            await bot.send_message(
+                chat_id,
+                f"Түнде {role_label} <b>{esc(player['name'])}</b> "
+                "аяусыз өлтірілген болды...",
+                parse_mode="HTML",
+            )
     else:
-        text = "☀️ НАСТУПИЛО УТРО\n\n✨ Этой ночью никто не погиб."
-
-    await bot.send_message(chat_id, text)
+        await bot.send_message(chat_id, "✨ Бұл түні ешкім өлген жоқ.")
 
     reports = game.get("journalist_reports") or []
-
-    if reports:
-
-        report_text = "📰 ГАЗЕТА\n\n"
-
-        for name, role in reports:
-            report_text += f"{name} — {ROLE_NAMES[role]}\n"
-
-        await bot.send_message(chat_id, report_text)
-
-    await asyncio.sleep(2)
+    for name, role in reports:
+        await bot.send_message(
+            chat_id,
+            f"📰 Журналистің тергеуі: <b>{esc(name)}</b> — "
+            f"{ROLE_NAMES_KK.get(role, ROLE_NAMES.get(role, role))}",
+            parse_mode="HTML",
+        )
 
     if await check_winner(chat_id):
         return
+
+    alive_count = len(alive_players(game))
+    await bot.send_message(
+        chat_id,
+        alive_roster_text(game)
+        + "\n\n<b>Олардың кейбіреулері:</b>\n"
+        + role_summary_text(game)
+        + f"\n<b>Барлығы: {alive_count} адам.</b>\n\n"
+        "Түн нәтижесін талқылау, тергеу жұмыстарын жүргізу уақыты келді...",
+        parse_mode="HTML",
+    )
 
     await discussion_phase(chat_id)
 
@@ -2499,25 +2592,16 @@ async def discussion_timer(chat_id, round_id):
 # VOTING KEYBOARD
 # =========================================================
 
-def voting_keyboard(game, voter_id):
-
+def voting_keyboard(game, voter_id=None):
     builder = InlineKeyboardBuilder()
-
     for player_id, player in game["players"].items():
-
         if not player["alive"]:
             continue
-
-        if player_id == voter_id:
-            continue
-
         builder.button(
-            text=f"⚖️ {short_name(player['name'])}",
+            text=f"👤 {short_name(player['name'])}",
             callback_data=f"vote:{player_id}:{game['round_id']}"
         )
-
-    builder.adjust(1)
-
+    builder.adjust(2)
     return builder.as_markup()
 
 
@@ -2526,53 +2610,25 @@ def voting_keyboard(game, voter_id):
 # =========================================================
 
 async def voting_phase(chat_id):
-
     if chat_id not in games:
         return
 
     game = games[chat_id]
-
     await cancel_timer(game)
-
     game["phase"] = "voting"
     game["round_id"] += 1
-
     current_round = game["round_id"]
-
     game["votes"] = {}
 
     await bot.send_message(
         chat_id,
-        "🗳️ ГОЛОСОВАНИЕ\n\n"
-        "Все живые игроки получили кнопки голосования в ЛС.\n\n"
-        f"⏱️ Время: {VOTING_TIME} секунд."
+        "⚖️ <b>Айыптыларды табу және жазалау уақыты келді.</b>\n"
+        f"Дауыс беру {VOTING_TIME} секундқа созылады",
+        reply_markup=voting_keyboard(game),
+        parse_mode="HTML",
     )
 
-    for player_id, player in game["players"].items():
-
-        if not player["alive"]:
-            continue
-
-        try:
-            await bot.send_message(
-                player_id,
-                "🗳️ ГОЛОСОВАНИЕ\n\n"
-                "Кого ты считаешь мафией?\n\n"
-                "Выбери одного игрока:",
-                reply_markup=voting_keyboard(game, player_id)
-            )
-        except Exception:
-            pass
-
-    await try_resolve_voting(chat_id)
-
-    if chat_id not in games:
-        return
-
-    if games[chat_id]["phase"] != "voting":
-        return
-
-    start_timer(games[chat_id], voting_timeout(chat_id, current_round))
+    start_timer(game, voting_timeout(chat_id, current_round))
 
 
 # =========================================================
@@ -2600,11 +2656,16 @@ async def vote_player(callback: CallbackQuery):
     game_chat_id = None
     game = None
 
-    for chat_id, current_game in games.items():
-        if user_id in current_game["players"]:
-            game_chat_id = chat_id
-            game = current_game
-            break
+    callback_chat_id = callback.message.chat.id if callback.message else None
+    if callback_chat_id in games and user_id in games[callback_chat_id]["players"]:
+        game_chat_id = callback_chat_id
+        game = games[callback_chat_id]
+    else:
+        for chat_id, current_game in games.items():
+            if user_id in current_game["players"]:
+                game_chat_id = chat_id
+                game = current_game
+                break
 
     if game is None:
         await callback.answer("❌ Игра не найдена.", show_alert=True)
@@ -2640,12 +2701,15 @@ async def vote_player(callback: CallbackQuery):
 
     game["votes"][user_id] = target_id
 
-    await safe_edit_message(
-        callback.message,
-        f"🗳️ ГОЛОС ПРИНЯТ\n\nТвой голос: {target['name']}"
-    )
-
     await callback.answer("✅ Голос принят.")
+
+    voter_name = game["players"][user_id]["name"]
+    await bot.send_message(
+        game_chat_id,
+        f"{mention(user_id, voter_name)} өз дауысын "
+        f"{mention(target_id, target['name'])} үшін берді",
+        parse_mode="HTML",
+    )
 
     await try_resolve_voting(game_chat_id)
 
@@ -2759,7 +2823,7 @@ async def resolve_voting(chat_id):
 
         text += "\n❌ Никто не был исключён."
 
-        await bot.send_message(chat_id, text)
+        await bot.send_message(chat_id, text, parse_mode="HTML")
 
         await asyncio.sleep(3)
 
@@ -2810,10 +2874,11 @@ async def resolve_voting(chat_id):
             exploded_victim["alive"] = False
 
     text = (
-        "🗳️ РЕЗУЛЬТАТ ГОЛОСОВАНИЯ\n\n"
+        "🗳️ <b>Дауыс беру нәтижесі:</b>\n"
         f"{votes_text}\n"
-        f"⚖️ ИСКЛЮЧЁН:\n{eliminated['name']}\n\n"
-        f"🎭 РОЛЬ: {ROLE_NAMES[eliminated['role']]}"
+        f"<b>{esc(eliminated['name'])}</b> дегенді асамыз! :)\n"
+        f"{esc(eliminated['name'])} "
+        f"{ROLE_NAMES_KK.get(eliminated['role'], ROLE_NAMES[eliminated['role']])} болды"
     )
 
     if exploded_victim:
@@ -2991,6 +3056,38 @@ async def status_command(message: Message):
     await message.answer(text)
 
 
+
+@dp.message(Command("game"))
+async def game_alias(message: Message):
+    await create_game(message)
+
+
+@dp.message(Command("stop", "cancel"))
+async def cancel_alias(message: Message):
+    if message.chat.type not in ["group", "supergroup"]:
+        await message.answer("❌ Команда доступна только в группе.")
+        return
+    game = games.get(message.chat.id)
+    if not game:
+        await message.answer("❌ Активной игры нет.")
+        return
+    if message.from_user.id != game["creator_id"]:
+        await message.answer("❌ Только создатель игры может её отменить.")
+        return
+    await cancel_timer(game)
+    del games[message.chat.id]
+    await message.answer("❌ Игра отменена.")
+
+
+@dp.message(Command("help"))
+async def help_group(message: Message):
+    await message.answer(
+        "🎭 Команды игры доступны через кнопку «/» Telegram.\n"
+        "Основные: /game — создать игру, /start — начать, "
+        "/status — статус, /stop — отменить."
+    )
+
+
 # =========================================================
 # MAIN / LOCAL POLLING + RENDER WEBHOOK
 # =========================================================
@@ -3005,6 +3102,35 @@ BASE_WEBHOOK_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET") or os.urandom(24).hex()
 
 
+async def register_bot_commands():
+    private_commands = [
+        BotCommand(command="start", description="Запустить бота"),
+        BotCommand(command="profile", description="Профиль"),
+        BotCommand(command="shop", description="Магазин"),
+        BotCommand(command="status", description="Статус игры"),
+        BotCommand(command="issue", description="Обращение разработчику"),
+    ]
+    group_commands = [
+        BotCommand(command="game", description="запустить новую игру (регистрация)"),
+        BotCommand(command="extend", description="продлить регистрацию"),
+        BotCommand(command="start", description="завершить регистрацию и начать игру"),
+        BotCommand(command="stop", description="отменить регистрацию"),
+        BotCommand(command="next", description="сообщить о следующей игре"),
+        BotCommand(command="top", description="рейтинг"),
+        BotCommand(command="settings", description="настройки игры"),
+        BotCommand(command="balance", description="баланс"),
+        BotCommand(command="prolong", description="продлить аренду"),
+        BotCommand(command="give", description="передать алмазы в чат"),
+        BotCommand(command="cancel", description="отменить игру"),
+        BotCommand(command="share", description="пригласить друзей"),
+        BotCommand(command="help", description="помощь"),
+        BotCommand(command="mafia", description="создать игру"),
+        BotCommand(command="status", description="статус игры"),
+    ]
+    await bot.set_my_commands(private_commands, scope=BotCommandScopeDefault())
+    await bot.set_my_commands(group_commands, scope=BotCommandScopeAllGroupChats())
+
+
 async def initialize_bot():
     """Initialize PostgreSQL and common bot state."""
     global BOT_USERNAME
@@ -3015,6 +3141,7 @@ async def initialize_bot():
 
     bot_info = await bot.get_me()
     BOT_USERNAME = bot_info.username
+    await register_bot_commands()
 
     print("================================")
     print("🎭 MAFIA BOT")
