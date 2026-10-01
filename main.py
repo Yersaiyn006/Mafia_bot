@@ -777,7 +777,7 @@ ROLE_NAMES_KK = {
     ROLE_DOCTOR: "👨‍⚕️ Дәрігер",
     ROLE_MANIAC: "🔪 Маньяк",
     ROLE_HOOKER: "💃 Көңілдес",
-    ROLE_LAWYER: "👨‍⚖️ Адвокат",
+    ROLE_LAWYER: "👨‍⚖️ Қорғаушы",
     ROLE_SUICIDE: "🤦 Суицид",
     ROLE_HOBO: "🧟 Бомж",
     ROLE_LUCKY: "🤞 Жолы болғыш",
@@ -1316,31 +1316,83 @@ ROLE_CAROUSEL = [
 ]
 
 
+def roles_list_text(user_id):
+    lang = get_lang(user_id)
+
+    if lang == "kk":
+        return (
+            "<b>Қолжетімді рөл тізімі</b>\n\n"
+            "Рөлдің сипатын көру үшін атауын басыңыз"
+        )
+
+    if lang == "en":
+        return (
+            "<b>Available roles</b>\n\n"
+            "Tap a role to see its description"
+        )
+
+    return (
+        "<b>Список доступных ролей</b>\n\n"
+        "Нажмите на название роли, чтобы посмотреть описание"
+    )
+
+
+def roles_list_keyboard(user_id):
+    builder = InlineKeyboardBuilder()
+    lang = get_lang(user_id)
+
+    for index, role in enumerate(ROLE_CAROUSEL):
+        builder.button(
+            text=role_name(role, lang),
+            callback_data=f"roles:page:{index}"
+        )
+
+    builder.button(
+        text=t(user_id, "btn_back"),
+        callback_data="menu:back_main"
+    )
+
+    builder.adjust(2, 2, 2, 2, 2, 2, 2, 1)
+    return builder.as_markup()
+
+
 def role_card_text(user_id, index):
     lang = get_lang(user_id)
     index %= len(ROLE_CAROUSEL)
     role = ROLE_CAROUSEL[index]
+
+    if lang == "kk":
+        return (
+            f"<b>Сіз - {role_name(role, lang)}</b>\n"
+            f"{role_description(role, lang)}"
+        )
+
+    if lang == "en":
+        return (
+            f"<b>You are - {role_name(role, lang)}</b>\n"
+            f"{role_description(role, lang)}"
+        )
+
     return (
-        f"{t(user_id, 'roles_title')}\n\n"
-        f"<b>{role_name(role, lang)}</b>\n\n"
-        f"{role_description(role, lang)}\n\n"
-        f"<i>{index + 1} / {len(ROLE_CAROUSEL)}</i>"
+        f"<b>Вы - {role_name(role, lang)}</b>\n"
+        f"{role_description(role, lang)}"
     )
 
 
 def roles_carousel_keyboard(user_id, index):
     builder = InlineKeyboardBuilder()
     total = len(ROLE_CAROUSEL)
+
     builder.button(text="◀️", callback_data=f"roles:page:{(index - 1) % total}")
     builder.button(text="▶️", callback_data=f"roles:page:{(index + 1) % total}")
-    builder.button(text=t(user_id, "btn_back"), callback_data="menu:back_main")
+    builder.button(text=t(user_id, "btn_back"), callback_data="roles:list")
+
     builder.adjust(2, 1)
     return builder.as_markup()
 
 
 def roles_text(user_id):
-    # Kept for compatibility with older calls.
-    return role_card_text(user_id, 0)
+    return roles_list_text(user_id)
 
 
 # ---------------------------------------------------------
@@ -1419,10 +1471,25 @@ async def menu_profile(callback: CallbackQuery):
 async def menu_roles(callback: CallbackQuery):
     user_id = callback.from_user.id
     get_user(user_id, callback.from_user.full_name)
+
     await safe_edit_message(
         callback.message,
-        role_card_text(user_id, 0),
-        roles_carousel_keyboard(user_id, 0),
+        roles_list_text(user_id),
+        roles_list_keyboard(user_id),
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@dp.callback_query(lambda c: c.data == "roles:list")
+async def menu_roles_list(callback: CallbackQuery):
+    user_id = callback.from_user.id
+    get_user(user_id, callback.from_user.full_name)
+
+    await safe_edit_message(
+        callback.message,
+        roles_list_text(user_id),
+        roles_list_keyboard(user_id),
         parse_mode="HTML",
     )
     await callback.answer()
