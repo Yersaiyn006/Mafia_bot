@@ -1065,11 +1065,12 @@ def admin_required_text(missing=None):
     )
 
 
-async def update_registration_lobby(chat_id, game, remaining):
+async def update_registration_lobby(chat_id, game, remaining=None):
+    """Refresh only the clean lobby card. Countdown notices are separate messages."""
     message_id = game.get("lobby_message_id")
     if not message_id:
         return
-    text = lobby_text(game) + f"\n\nДо окончания регистрации {format_registration_time(remaining)}"
+    text = lobby_text(game)
     try:
         text = await localize_game_text(game, text)
         await bot.edit_message_text(
@@ -1103,7 +1104,14 @@ async def registration_timeout(chat_id, round_id):
 
             should_notice = first_notice or (remaining % 30 == 29)
             if should_notice and remaining != last_notice:
-                await update_registration_lobby(chat_id, game, remaining)
+                # Keep the registration card clean. True Mafia shows time as a
+                # separate service message instead of stuffing it into the lobby.
+                await update_registration_lobby(chat_id, game)
+                await send_localized_message(
+                    chat_id,
+                    f"До окончания регистрации {format_registration_time(remaining)}",
+                    reply_markup=lobby_keyboard(game),
+                )
                 last_notice = remaining
                 first_notice = False
 
@@ -1167,7 +1175,7 @@ async def clear_day_mutes(chat_id, game):
 # =========================================================
 
 def lobby_keyboard(game=None):
-
+    """True Mafia-style lobby: one clean Join button, nothing else."""
     builder = InlineKeyboardBuilder()
     lang = game_lang(game) if game else "ru"
     if game and BOT_USERNAME and game.get("chat_id") is not None:
@@ -1176,27 +1184,52 @@ def lobby_keyboard(game=None):
             url=f"https://t.me/{BOT_USERNAME}?start=join_{game['chat_id']}"
         )
     else:
-        builder.button(text=ui_label(lang, "🤵🏻 Присоединиться"), callback_data="join_game")
-    builder.button(text=ui_label(lang, "🚪 Выйти"), callback_data="leave_game")
-    builder.button(text=ui_label(lang, "🔄 Обновить"), callback_data="refresh_lobby")
-    builder.button(text=ui_label(lang, "▶️ Начать"), callback_data="start_game")
-    builder.button(text=ui_label(lang, "❌ Отменить игру"), callback_data="cancel_game")
-    builder.adjust(2, 2, 1)
+        builder.button(
+            text=ui_label(lang, "🤵🏻 Присоединиться"),
+            callback_data="join_game"
+        )
+    builder.adjust(1)
     return builder.as_markup()
 
 
+def _player_count_ru(count: int) -> str:
+    if count % 10 == 1 and count % 100 != 11:
+        return "игрок"
+    if count % 10 in (2, 3, 4) and count % 100 not in (12, 13, 14):
+        return "игрока"
+    return "игроков"
+
+
 def lobby_text(game):
+    """Compact registration card matching the reference True Mafia layout."""
     players = game["players"]
+    lang = game_lang(game)
+    count = len(players)
 
-    text = "🤵🏻 <b>Ведётся набор в игру</b>\n\n<b>Зарегистрировались:</b>\n"
-    if players:
-        for player_id, player in players.items():
-            text += f"{mention(player_id, player['name'])}\n"
+    # Base text is written per supported primary language so the lobby stays natural
+    # instead of producing the old stacked list / "Итого" block. Other languages
+    # are translated by the existing localization layer.
+    if lang == "kk":
+        title = "🤵🏻 <b>Ойынға тіркелу ашық</b>"
+        registered = "<b>Тіркелгендер:</b>"
+        total = f"Қазір {count} ойыншы тіркелді."
+    elif lang == "en":
+        title = "🤵🏻 <b>Registration is open</b>"
+        registered = "<b>Registered:</b>"
+        total = f"{count} player{'s' if count != 1 else ''} registered so far."
     else:
-        text += "—\n"
+        title = "🤵🏻 <b>Регистрация открыта</b>"
+        registered = "<b>Зарегистрировались:</b>"
+        total = f"Пока зарегистрировано {count} {_player_count_ru(count)}."
 
-    text += f"\n<b>Итого {len(players)} чел.</b>"
-    return text
+    names = ", ".join(
+        mention(player_id, player["name"])
+        for player_id, player in players.items()
+    )
+
+    if names:
+        return f"{title}\n\n{registered}\n{names}\n\n{total}"
+    return f"{title}\n\n{registered}\n\n{total}"
 
 
 # =========================================================
