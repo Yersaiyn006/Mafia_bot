@@ -4160,23 +4160,31 @@ async def discussion_timer(chat_id, round_id):
 # =========================================================
 
 def voting_keyboard(game, voter_id=None):
+    """True Mafia-style day voting: clean full-width vertical player list."""
     builder = InlineKeyboardBuilder()
+
     for player_id, player in game["players"].items():
-        if not player["alive"]:
+        if not player.get("alive"):
             continue
+
+        # On a personalized keyboard the voter never sees themselves.
+        if voter_id is not None and player_id == voter_id:
+            continue
+
         builder.button(
-            text=f"{'👤 ' if game_cfg(game).get('show_emoji', True) else ''}{short_name(player['name'])}",
+            text=short_name(player["name"]),
             callback_data=f"vote:{player_id}:{game['round_id']}"
         )
+
     if game_cfg(game).get("skip_voting", True):
-        builder.button(text=ui_label(game_lang(game), "🚫 Пропустить голос"), callback_data=f"vote:0:{game['round_id']}")
-    builder.adjust(2)
+        builder.button(
+            text=ui_label(game_lang(game), "🚫 Пропустить голос"),
+            callback_data=f"vote:0:{game['round_id']}"
+        )
+
+    # Exactly one wide button per row, like True Mafia.
+    builder.adjust(1)
     return builder.as_markup()
-
-
-# =========================================================
-# VOTING
-# =========================================================
 
 async def voting_phase(chat_id):
     if chat_id not in games:
@@ -4494,7 +4502,7 @@ def kamikaze_keyboard(game, kamikaze_id):
     for pid, player in game["players"].items():
         if player.get("alive") and pid != kamikaze_id:
             builder.button(
-                text=f"👤 {short_name(player['name'])}",
+                text=short_name(player["name"]),
                 callback_data=f"kamikaze:{pid}:{game['round_id']}"
             )
     builder.adjust(1)
