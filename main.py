@@ -188,13 +188,46 @@ TRANSLATION_CACHE = {}
 DYNAMIC_LABELS = {}
 
 
+def detect_game_source_language(text):
+    """The bot's authored game strings are RU/KK/EN. Never let an external
+    translator guess Uzbek for a short Cyrillic phrase."""
+    plain = re.sub(r"<[^>]+>", " ", str(text or "")).lower()
+
+    # Unique Kazakh letters are decisive.
+    if re.search(r"[әғқңөұүһі]", plain):
+        return "kk"
+
+    # Common Kazakh game/UI words that may contain no unique Kazakh letters.
+    kk_words = {
+        "ойын", "ойыншы", "ойыншылар", "дауыс", "беру", "түн", "күн",
+        "таңда", "таңдады", "өлді", "өлтірді", "тірі", "құрбан",
+        "мафия", "дәрігер", "бейбіт", "тұрғын", "қорғаушы", "кезек",
+        "басталды", "аяқталды", "қалды", "үшін", "сен", "сіз", "кім",
+        "және", "немесе", "келесі", "хабарлама", "жібер", "қосылды"
+    }
+    words = set(re.findall(r"[а-яёәғқңөұүһі]+", plain))
+    if len(words & kk_words) >= 2:
+        return "kk"
+
+    # Latin-only authored strings in the project are English.
+    if re.search(r"[a-z]", plain) and not re.search(r"[а-яёәғқңөұүһі]", plain):
+        return "en"
+
+    return "ru"
+
+
 async def auto_translate(text, target_lang):
-    """Translate game/UI text without an API key. HTML chunks are protected so
-    Telegram links/formatting do not get mangled. On any network failure the
-    original text is returned, so translation can never crash the game."""
+    """Strict RU/KK localization. Source language is explicit, never auto/Uzbek."""
     if not text or not target_lang:
         return text
-    cache_key = (target_lang, text)
+
+    target_lang = "kk" if target_lang == "kk" else "ru" if target_lang == "ru" else target_lang
+    source_lang = detect_game_source_language(text)
+
+    if source_lang == target_lang:
+        return text
+
+    cache_key = (source_lang, target_lang, text)
     if cache_key in TRANSLATION_CACHE:
         return TRANSLATION_CACHE[cache_key]
 
@@ -212,7 +245,7 @@ async def auto_translate(text, target_lang):
         async with ClientSession() as session:
             async with session.get(
                 "https://translate.googleapis.com/translate_a/single",
-                params={"client":"gtx", "sl":"auto", "tl":target_lang, "dt":"t", "q":work},
+                params={"client":"gtx", "sl":source_lang, "tl":target_lang, "dt":"t", "q":work},
                 timeout=8,
             ) as resp:
                 if resp.status != 200:
@@ -277,6 +310,45 @@ def ui_label(lang, text):
 async def localize_game_text(game, text):
     lang = game_lang(game) if game else "ru"
     return await auto_translate(text, lang)
+
+
+
+def resolve_game_for_chat(chat_id):
+    game = games.get(chat_id)
+    if game is not None:
+        return game
+    for current in games.values():
+        if chat_id in current.get("players", {}):
+            return current
+    return None
+
+
+async def localize_for_chat(chat_id, text):
+    if text is None:
+        return text
+
+    game = resolve_game_for_chat(chat_id)
+    if game is not None:
+        lang = game_lang(game)
+        return await auto_translate(text, lang)
+
+    if chat_id in chat_settings:
+        lang = get_chat_settings(chat_id).get("language", "ru")
+        return await auto_translate(text, lang)
+
+    return text
+
+
+async def localized_callback_answer(callback, text=None, **kwargs):
+    if text is not None:
+        chat_id = callback.message.chat.id if callback.message else callback.from_user.id
+        text = await localize_for_chat(chat_id, text)
+    return await callback.answer(text, **kwargs)
+
+
+async def localized_message_answer(message, text, **kwargs):
+    text = await localize_for_chat(message.chat.id, text)
+    return await bot.send_message(message.chat.id, text, **kwargs)
 
 
 def strip_emoji(text):
@@ -720,11 +792,11 @@ async def remember_bot_adder(event: ChatMemberUpdated):
 @dp.message(Command("settings"))
 async def settings_command(message: Message):
     if message.chat.type not in ("group","supergroup"):
-        await message.answer("⚠️ /settings нужно открыть из группы, чтобы настройки были привязаны именно к ней.")
+        await localized_message_answer(message, "⚠️ /settings нужно открыть из группы, чтобы настройки были привязаны именно к ней.")
         return
     chat_id=message.chat.id
     if not await is_settings_admin(chat_id,message.from_user.id):
-        await message.answer("❌ Настройки доступны только владельцу/администратору группы.")
+        await localized_message_answer(message, "❌ Настройки доступны только владельцу/администратору группы.")
         return
     cfg=get_chat_settings(chat_id)
     await ensure_language_pack(cfg.get("language", "ru"))
@@ -737,9 +809,9 @@ async def settings_command(message: Message):
     except Exception:
         try:
             await send_settings_home(message.from_user.id, chat_id)
-            await message.answer("⚙️ Telegram не принял ephemeral-сообщение, поэтому настройки открыты в личке.")
+            await localized_message_answer(message, "⚙️ Telegram не принял ephemeral-сообщение, поэтому настройки открыты в личке.")
         except Exception:
-            await message.answer("❌ Не удалось открыть настройки. Убедись, что бот администратор группы и ты запускал его в личке.")
+            await localized_message_answer(message, "❌ Не удалось открыть настройки. Убедись, что бот администратор группы и ты запускал его в личке.")
 
 
 @dp.callback_query(lambda c: c.data and c.data.startswith("st:"))
@@ -749,9 +821,9 @@ async def settings_callbacks(callback: CallbackQuery):
     try:
         chat_id=int(parts[-1])
     except Exception:
-        await callback.answer("Ошибка настроек",show_alert=True); return
+        await localized_callback_answer(callback, "Ошибка настроек",show_alert=True); return
     if not await is_settings_admin(chat_id,callback.from_user.id):
-        await callback.answer("Нет доступа",show_alert=True); return
+        await localized_callback_answer(callback, "Нет доступа",show_alert=True); return
     cfg=get_chat_settings(chat_id); lang=cfg.get("language","ru")
 
     if action=="home":
@@ -807,7 +879,7 @@ async def settings_callbacks(callback: CallbackQuery):
         await settings_edit(callback.message, chat_id,stx(lang,'choose_lang'),language_settings_keyboard(chat_id))
     elif action=="setlang":
         code=parts[2]
-        if code not in dict(LANGUAGES): await callback.answer("❌",show_alert=True); return
+        if code not in dict(LANGUAGES): await localized_callback_answer(callback, "❌",show_alert=True); return
         cfg["language"]=code; await save_chat_settings(chat_id)
         await ensure_language_pack(code)
         await settings_edit(callback.message, chat_id,f"{stx(code,'choose_lang')}",language_settings_keyboard(chat_id))
@@ -827,7 +899,7 @@ async def settings_callbacks(callback: CallbackQuery):
     elif action=="exit":
         await save_chat_settings(chat_id)
         await settings_edit(callback.message, chat_id,stx(lang,"saved"),None)
-    await callback.answer()
+    await localized_callback_answer(callback, )
 
 
 
@@ -1037,6 +1109,8 @@ def mention(user_id, name):
 
 async def safe_edit_message(message, text=None, reply_markup=None, parse_mode=None):
     try:
+        if text is not None and getattr(message, "chat", None):
+            text = await localize_for_chat(message.chat.id, text)
         if getattr(message, "ephemeral_message_id", None):
             if text is not None:
                 await message.edit_ephemeral_text(
@@ -1313,19 +1387,19 @@ async def start(message: Message):
         if game and not game.get("started"):
             ok, missing = await bot_game_admin_check(chat_id)
             if not ok:
-                await message.answer(admin_required_text(missing))
+                await localized_message_answer(message, admin_required_text(missing))
                 return
             cfg = game_cfg(game)
             if cfg.get("admin_only_start", True) and not await is_settings_admin(chat_id, message.from_user.id):
-                await message.answer("❌ Только администратор может начать игру.")
+                await localized_message_answer(message, "❌ Только администратор может начать игру.")
                 return
             if len(game["players"]) < MIN_PLAYERS:
-                await message.answer(f"❌ Нужно минимум {MIN_PLAYERS} игрока.")
+                await localized_message_answer(message, f"❌ Нужно минимум {MIN_PLAYERS} игрока.")
                 return
-            await message.answer(await localize_game_text(game, "🎭 Игра начинается..."))
+            await localized_message_answer(message, await localize_game_text(game, "🎭 Игра начинается..."))
             await start_real_game(chat_id)
             return
-        await message.answer(
+        await localized_message_answer(message, 
             "🎭 МАФИЯ\n\n"
             "Используй /game или /mafia, чтобы создать игру в этой группе.\n\n"
             "После начала игры все личные действия будут приходить в личные сообщения."
@@ -1342,19 +1416,19 @@ async def start(message: Message):
 
         game = games.get(target_chat_id) if target_chat_id is not None else None
         if not game or game.get("started") or game.get("phase") != "lobby":
-            await message.answer("❌ Регистрация в эту игру уже завершена.")
+            await localized_message_answer(message, "❌ Регистрация в эту игру уже завершена.")
             return
         if user_id in game["players"]:
-            await message.answer("Ты уже присоединился к этой игре.")
+            await localized_message_answer(message, "Ты уже присоединился к этой игре.")
             return
         if len(game["players"]) >= MAX_PLAYERS:
-            await message.answer(f"❌ В одной игре максимум {MAX_PLAYERS} игроков.")
+            await localized_message_answer(message, f"❌ В одной игре максимум {MAX_PLAYERS} игроков.")
             return
 
         until = leave_cooldowns.get((target_chat_id, user_id), 0)
         if until > time.time():
             left = int(until - time.time())
-            await message.answer(f"⏳ После досрочного выхода нужно подождать ещё {left} сек.")
+            await localized_message_answer(message, f"⏳ После досрочного выхода нужно подождать ещё {left} сек.")
             return
 
         game["players"][user_id] = {
@@ -1377,13 +1451,13 @@ async def start(message: Message):
         except Exception:
             pass
 
-        await message.answer(
+        await localized_message_answer(message, 
             f"Ты присоединился к игре в <b>{esc(chat_title)}</b> и 🤵🏻 <b>{esc(BOT_DISPLAY_NAME)}</b>",
             parse_mode="HTML",
         )
         return
 
-    await message.answer(
+    await localized_message_answer(message, 
         t(user_id, "greeting"),
         reply_markup=main_menu_keyboard(user_id),
     )
@@ -1395,7 +1469,7 @@ async def profile_command(message: Message):
     user_id = message.from_user.id
     get_user(user_id, message.from_user.full_name)
 
-    await message.answer(
+    await localized_message_answer(message, 
         profile_text(user_id),
         reply_markup=profile_keyboard(user_id),
         parse_mode="HTML",
@@ -1408,7 +1482,7 @@ async def shop_command(message: Message):
     user_id = message.from_user.id
     get_user(user_id, message.from_user.full_name)
 
-    await message.answer(
+    await localized_message_answer(message, 
         shop_text(user_id),
         reply_markup=shop_keyboard(user_id),
     )
@@ -1422,25 +1496,25 @@ async def shop_command(message: Message):
 async def create_game(message: Message):
 
     if message.chat.type not in ["group", "supergroup"]:
-        await message.answer("❌ Создать игру можно только в группе.")
+        await localized_message_answer(message, "❌ Создать игру можно только в группе.")
         return
 
     chat_id = message.chat.id
 
     if chat_id in games:
-        await message.answer("❌ В этой группе уже есть активная игра.")
+        await localized_message_answer(message, "❌ В этой группе уже есть активная игра.")
         return
 
     ok, missing = await bot_game_admin_check(chat_id)
     if not ok:
-        await message.answer(admin_required_text(missing))
+        await localized_message_answer(message, admin_required_text(missing))
         return
 
     get_user(message.from_user.id, message.from_user.full_name)
     cfg = get_chat_settings(chat_id)
     await ensure_language_pack(cfg.get("language", "ru"))
     if cfg.get("admin_only_start", True) and not await is_settings_admin(chat_id, message.from_user.id):
-        await message.answer("❌ В этой группе запуск новой игры разрешён только администраторам.")
+        await localized_message_answer(message, "❌ В этой группе запуск новой игры разрешён только администраторам.")
         return
 
     games[chat_id] = create_game_state(message.from_user.id, chat_id)
@@ -1449,7 +1523,7 @@ async def create_game(message: Message):
 
     registration_seconds = int(cfg["timings"].get("registration", 60))
     game["registration_deadline"] = time.time() + registration_seconds
-    sent = await message.answer(
+    sent = await localized_message_answer(message, 
         await localize_game_text(game, lobby_text(game)),
         reply_markup=lobby_keyboard(game),
         parse_mode="HTML"
@@ -1473,13 +1547,13 @@ async def join_game(callback: CallbackQuery):
     chat_id = callback.message.chat.id
 
     if chat_id not in games:
-        await callback.answer("❌ Игра больше не существует.", show_alert=True)
+        await localized_callback_answer(callback, "❌ Игра больше не существует.", show_alert=True)
         return
 
     game = games[chat_id]
 
     if game["started"]:
-        await callback.answer("❌ Игра уже началась.", show_alert=True)
+        await localized_callback_answer(callback, "❌ Игра уже началась.", show_alert=True)
         return
 
     user_id = callback.from_user.id
@@ -1488,15 +1562,15 @@ async def join_game(callback: CallbackQuery):
     until = leave_cooldowns.get((chat_id, user_id), 0)
     if until > time.time():
         left = int(until - time.time())
-        await callback.answer(f"⏳ После досрочного выхода нужно подождать ещё {left} сек.", show_alert=True)
+        await localized_callback_answer(callback, f"⏳ После досрочного выхода нужно подождать ещё {left} сек.", show_alert=True)
         return
 
     if user_id in game["players"]:
-        await callback.answer("Ты уже участвуешь.", show_alert=True)
+        await localized_callback_answer(callback, "Ты уже участвуешь.", show_alert=True)
         return
 
     if len(game["players"]) >= MAX_PLAYERS:
-        await callback.answer(f"❌ В одной игре максимум {MAX_PLAYERS} игроков.", show_alert=True)
+        await localized_callback_answer(callback, f"❌ В одной игре максимум {MAX_PLAYERS} игроков.", show_alert=True)
         return
 
     game["players"][user_id] = {
@@ -1517,7 +1591,7 @@ async def join_game(callback: CallbackQuery):
     try:
         chat = await bot.get_chat(chat_id)
         chat_title = chat.title or "этой группе"
-        await bot.send_message(
+        await send_localized_message(
             user_id,
             f"Ты присоединился к игре в <b>{esc(chat_title)}</b> и 🤵🏻 <b>{esc(BOT_DISPLAY_NAME)}</b>",
             parse_mode="HTML",
@@ -1526,7 +1600,7 @@ async def join_game(callback: CallbackQuery):
         # Telegram does not let a bot initiate a private chat before the user has opened it.
         pass
 
-    await callback.answer("✅ Ты присоединился!")
+    await localized_callback_answer(callback, "✅ Ты присоединился!")
 
 
 # =========================================================
@@ -1539,19 +1613,19 @@ async def leave_game(callback: CallbackQuery):
     chat_id = callback.message.chat.id
 
     if chat_id not in games:
-        await callback.answer("❌ Игра не существует.", show_alert=True)
+        await localized_callback_answer(callback, "❌ Игра не существует.", show_alert=True)
         return
 
     game = games[chat_id]
 
     if game["started"]:
-        await callback.answer("❌ Игра уже началась.", show_alert=True)
+        await localized_callback_answer(callback, "❌ Игра уже началась.", show_alert=True)
         return
 
     user_id = callback.from_user.id
 
     if user_id not in game["players"]:
-        await callback.answer("Ты не участвуешь.", show_alert=True)
+        await localized_callback_answer(callback, "Ты не участвуешь.", show_alert=True)
         return
 
     was_creator = (user_id == game["creator_id"])
@@ -1569,7 +1643,7 @@ async def leave_game(callback: CallbackQuery):
                 callback.message,
                 "🎭 Лобби закрыто.\n\nВсе игроки вышли из игры."
             )
-            await callback.answer("🚪 Игра закрыта.")
+            await localized_callback_answer(callback, "🚪 Игра закрыта.")
             return
 
     await safe_edit_message(
@@ -1578,7 +1652,7 @@ async def leave_game(callback: CallbackQuery):
         lobby_keyboard(game),
         parse_mode="HTML"
     )
-    await callback.answer("🚪 Ты вышел из игры.")
+    await localized_callback_answer(callback, "🚪 Ты вышел из игры.")
 
 
 # =========================================================
@@ -1591,13 +1665,13 @@ async def refresh_lobby(callback: CallbackQuery):
     chat_id = callback.message.chat.id
 
     if chat_id not in games:
-        await callback.answer("❌ Игра не существует.", show_alert=True)
+        await localized_callback_answer(callback, "❌ Игра не существует.", show_alert=True)
         return
 
     game = games[chat_id]
 
     if game["started"]:
-        await callback.answer("Игра уже началась.")
+        await localized_callback_answer(callback, "Игра уже началась.")
         return
 
     await safe_edit_message(
@@ -1606,7 +1680,7 @@ async def refresh_lobby(callback: CallbackQuery):
         lobby_keyboard(game),
         parse_mode="HTML"
     )
-    await callback.answer("🔄 Обновлено.")
+    await localized_callback_answer(callback, "🔄 Обновлено.")
 
 
 # =========================================================
@@ -1619,7 +1693,7 @@ async def cancel_game(callback: CallbackQuery):
     chat_id = callback.message.chat.id
 
     if chat_id not in games:
-        await callback.answer("❌ Игра не существует.", show_alert=True)
+        await localized_callback_answer(callback, "❌ Игра не существует.", show_alert=True)
         return
 
     game = games[chat_id]
@@ -1628,7 +1702,7 @@ async def cancel_game(callback: CallbackQuery):
     if game_cfg(game).get("moderator_features", True):
         can_cancel = can_cancel or await is_settings_admin(chat_id, callback.from_user.id)
     if not can_cancel:
-        await callback.answer("❌ Отменить игру может создатель или администратор.", show_alert=True)
+        await localized_callback_answer(callback, "❌ Отменить игру может создатель или администратор.", show_alert=True)
         return
 
     await cancel_timer(game)
@@ -1638,7 +1712,7 @@ async def cancel_game(callback: CallbackQuery):
         callback.message,
         "❌ ИГРА ОТМЕНЕНА\n\nСоздатель отменил лобби."
     )
-    await callback.answer("Игра отменена.")
+    await localized_callback_answer(callback, "Игра отменена.")
 
 
 # =========================================================
@@ -1651,35 +1725,35 @@ async def start_game(callback: CallbackQuery):
     chat_id = callback.message.chat.id
 
     if chat_id not in games:
-        await callback.answer("❌ Игра не найдена.", show_alert=True)
+        await localized_callback_answer(callback, "❌ Игра не найдена.", show_alert=True)
         return
 
     game = games[chat_id]
 
     ok, missing = await bot_game_admin_check(chat_id)
     if not ok:
-        await callback.answer("❌ Сначала выдай боту права администратора.", show_alert=True)
+        await localized_callback_answer(callback, "❌ Сначала выдай боту права администратора.", show_alert=True)
         await send_localized_message(chat_id, admin_required_text(missing))
         return
 
     cfg = game_cfg(game)
     if cfg.get("admin_only_start", True):
         if not await is_settings_admin(chat_id, callback.from_user.id):
-            await callback.answer("❌ Только администратор может начать игру.", show_alert=True)
+            await localized_callback_answer(callback, "❌ Только администратор может начать игру.", show_alert=True)
             return
     elif callback.from_user.id not in game["players"]:
-        await callback.answer("❌ Сначала войди в игру.", show_alert=True)
+        await localized_callback_answer(callback, "❌ Сначала войди в игру.", show_alert=True)
         return
 
     if len(game["players"]) < MIN_PLAYERS:
-        await callback.answer(f"❌ Нужно минимум {MIN_PLAYERS} игрока.", show_alert=True)
+        await localized_callback_answer(callback, f"❌ Нужно минимум {MIN_PLAYERS} игрока.", show_alert=True)
         return
 
     if game["started"]:
-        await callback.answer("❌ Игра уже началась.", show_alert=True)
+        await localized_callback_answer(callback, "❌ Игра уже началась.", show_alert=True)
         return
 
-    await callback.answer("🎭 Игра начинается...")
+    await localized_callback_answer(callback, "🎭 Игра начинается...")
     await start_real_game(chat_id)
 
 
@@ -2558,7 +2632,7 @@ async def menu_back_main(callback: CallbackQuery):
         t(user_id, "greeting"),
         main_menu_keyboard(user_id),
     )
-    await callback.answer()
+    await localized_callback_answer(callback, )
 
 
 @dp.callback_query(lambda c: c.data == "menu:language")
@@ -2572,7 +2646,7 @@ async def menu_language(callback: CallbackQuery):
         t(user_id, "lang_choose"),
         language_keyboard(),
     )
-    await callback.answer()
+    await localized_callback_answer(callback, )
 
 
 @dp.callback_query(lambda c: c.data.startswith("lang:"))
@@ -2583,7 +2657,7 @@ async def menu_language_set(callback: CallbackQuery):
     profile = get_user(user_id, callback.from_user.full_name)
 
     if code not in dict(PROFILE_LANGUAGES):
-        await callback.answer("❌", show_alert=True)
+        await localized_callback_answer(callback, "❌", show_alert=True)
         return
 
     profile["language"] = code
@@ -2591,7 +2665,7 @@ async def menu_language_set(callback: CallbackQuery):
 
     # Сразу отвечаем на выбранном языке и мгновенно перерисовываем
     # главное меню в новом языке — без дополнительных нажатий.
-    await callback.answer(t(user_id, "lang_saved"))
+    await localized_callback_answer(callback, t(user_id, "lang_saved"))
 
     await safe_edit_message(
         callback.message,
@@ -2612,7 +2686,7 @@ async def menu_profile(callback: CallbackQuery):
         profile_keyboard(user_id),
         parse_mode="HTML",
     )
-    await callback.answer()
+    await localized_callback_answer(callback, )
 
 
 @dp.callback_query(lambda c: c.data == "menu:roles")
@@ -2626,7 +2700,7 @@ async def menu_roles(callback: CallbackQuery):
         roles_list_keyboard(user_id),
         parse_mode="HTML",
     )
-    await callback.answer()
+    await localized_callback_answer(callback, )
 
 
 @dp.callback_query(lambda c: c.data == "roles:list")
@@ -2640,7 +2714,7 @@ async def menu_roles_list(callback: CallbackQuery):
         roles_list_keyboard(user_id),
         parse_mode="HTML",
     )
-    await callback.answer()
+    await localized_callback_answer(callback, )
 
 
 @dp.callback_query(lambda c: c.data and c.data.startswith("roles:page:"))
@@ -2657,7 +2731,7 @@ async def menu_roles_page(callback: CallbackQuery):
         roles_carousel_keyboard(user_id, index),
         parse_mode="HTML",
     )
-    await callback.answer()
+    await localized_callback_answer(callback, )
 
 
 
@@ -2703,7 +2777,7 @@ async def menu_join_chat(callback: CallbackQuery):
     builder.adjust(1)
 
     await safe_edit_message(callback.message, text, builder.as_markup())
-    await callback.answer()
+    await localized_callback_answer(callback, )
 
 
 # ---------------------------------------------------------
@@ -2721,7 +2795,7 @@ async def menu_shop(callback: CallbackQuery):
         shop_text(user_id),
         shop_keyboard(user_id),
     )
-    await callback.answer()
+    await localized_callback_answer(callback, )
 
 
 @dp.callback_query(lambda c: c.data.startswith("shop:buy:"))
@@ -2734,7 +2808,7 @@ async def shop_buy(callback: CallbackQuery):
     item = SHOP_ITEMS.get(item_key)
 
     if not item:
-        await callback.answer("❌", show_alert=True)
+        await localized_callback_answer(callback, "❌", show_alert=True)
         return
 
     if profile[item["currency"]] < item["cost"]:
@@ -2743,7 +2817,7 @@ async def shop_buy(callback: CallbackQuery):
             if item["currency"] == "diamonds"
             else "not_enough_money"
         )
-        await callback.answer(t(user_id, key), show_alert=True)
+        await localized_callback_answer(callback, t(user_id, key), show_alert=True)
         return
 
     profile[item["currency"]] -= item["cost"]
@@ -2751,7 +2825,7 @@ async def shop_buy(callback: CallbackQuery):
 
     await save_users()
 
-    await callback.answer(
+    await localized_callback_answer(callback, 
         t(user_id, "bought", item=t(user_id, item["name_key"]))
     )
 
@@ -2780,7 +2854,7 @@ async def menu_buy_diamond(callback: CallbackQuery):
     )
 
     await safe_edit_message(callback.message, text, diamond_keyboard(user_id))
-    await callback.answer()
+    await localized_callback_answer(callback, )
 
 
 @dp.callback_query(lambda c: c.data == "menu:buy_money")
@@ -2796,7 +2870,7 @@ async def menu_buy_money(callback: CallbackQuery):
     )
 
     await safe_edit_message(callback.message, text, money_keyboard(user_id))
-    await callback.answer()
+    await localized_callback_answer(callback, )
 
 
 async def send_purchase_invoice(callback, kind, amount, price_kzt, title, label):
@@ -2804,7 +2878,7 @@ async def send_purchase_invoice(callback, kind, amount, price_kzt, title, label)
     user_id = callback.from_user.id
 
     if not PROVIDER_TOKEN:
-        await callback.answer(
+        await localized_callback_answer(callback, 
             t(user_id, "payments_not_configured"),
             show_alert=True,
         )
@@ -2820,9 +2894,9 @@ async def send_purchase_invoice(callback, kind, amount, price_kzt, title, label)
             currency="KZT",
             prices=[LabeledPrice(label=label, amount=price_kzt * 100)],
         )
-        await callback.answer()
+        await localized_callback_answer(callback, )
     except Exception:
-        await callback.answer(
+        await localized_callback_answer(callback, 
             t(user_id, "payments_not_configured"),
             show_alert=True,
         )
@@ -2835,7 +2909,7 @@ async def diamond_buy(callback: CallbackQuery):
     price = dict(DIAMOND_PACKAGES).get(amount)
 
     if price is None:
-        await callback.answer("❌", show_alert=True)
+        await localized_callback_answer(callback, "❌", show_alert=True)
         return
 
     await send_purchase_invoice(
@@ -2852,7 +2926,7 @@ async def money_buy(callback: CallbackQuery):
     price = dict(MONEY_PACKAGES).get(amount)
 
     if price is None:
-        await callback.answer("❌", show_alert=True)
+        await localized_callback_answer(callback, "❌", show_alert=True)
         return
 
     await send_purchase_invoice(
@@ -2893,7 +2967,7 @@ async def successful_payment_handler(message: Message):
 
     await save_users()
 
-    await message.answer(
+    await localized_message_answer(message, 
         profile_text(user_id),
         reply_markup=profile_keyboard(user_id),
         parse_mode="HTML",
@@ -3113,8 +3187,8 @@ async def start_real_game(chat_id):
         try:
             await send_localized_message(
                 player_id,
-                f"<b>Ты - {ROLE_NAMES.get(player['role'], player['role']).split(' ', 1)[-1]}!</b>\n"
-                f"{ROLE_DESCRIPTIONS_RU.get(player['role'], role_description(player['role'], 'ru'))}",
+                f"<b>{role_name(player['role'], player_lang)}</b>\n\n"
+                f"{role_description(player['role'], player_lang)}",
                 parse_mode="HTML"
             )
         except Exception:
@@ -3128,7 +3202,7 @@ async def start_real_game(chat_id):
     if len(mafia_members) > 1:
         for pid, _ in mafia_members:
             allies = [
-                f"{p['name']} - {'Дон' if p['role'] == ROLE_DON else 'Мафия'}"
+                f"{p['name']} - {role_name(p['role'], game_lang(game)).split(' ', 1)[-1]}"
                 for other_id, p in mafia_members if other_id != pid
             ]
             if allies:
@@ -3384,13 +3458,13 @@ async def night_phase(chat_id):
 async def detective_mode_action(callback: CallbackQuery):
     parts = callback.data.split(":")
     if len(parts) != 3:
-        await callback.answer("❌ Ошибка.", show_alert=True)
+        await localized_callback_answer(callback, "❌ Ошибка.", show_alert=True)
         return
     _, mode, round_text = parts
     try:
         round_id = int(round_text)
     except ValueError:
-        await callback.answer("❌ Ошибка.", show_alert=True)
+        await localized_callback_answer(callback, "❌ Ошибка.", show_alert=True)
         return
     user_id = callback.from_user.id
     game_chat_id = None
@@ -3400,14 +3474,14 @@ async def detective_mode_action(callback: CallbackQuery):
             game_chat_id, game = cid, current
             break
     if not game or game.get("phase") != "night" or game.get("round_id") != round_id:
-        await callback.answer("❌ Это действие уже устарело.", show_alert=True)
+        await localized_callback_answer(callback, "❌ Это действие уже устарело.", show_alert=True)
         return
     player = game["players"].get(user_id)
     if not player or not player.get("alive") or player.get("role") != ROLE_DETECTIVE:
-        await callback.answer("❌ Действие недоступно.", show_alert=True)
+        await localized_callback_answer(callback, "❌ Действие недоступно.", show_alert=True)
         return
     if mode not in ("check", "shoot"):
-        await callback.answer("❌ Ошибка.", show_alert=True)
+        await localized_callback_answer(callback, "❌ Ошибка.", show_alert=True)
         return
     game["detective_modes"][user_id] = mode
     targets = action_targets(game, "detective", user_id)
@@ -3417,21 +3491,21 @@ async def detective_mode_action(callback: CallbackQuery):
         f"🕵️ КОМИССАР КАТТАНИ\n\n{prompt}",
         night_keyboard(game, targets, "detective"),
     )
-    await callback.answer()
+    await localized_callback_answer(callback, )
 
 
 @dp.callback_query(lambda c: (c.data and c.data.startswith("night:")))
 async def night_action(callback: CallbackQuery):
     parts = callback.data.split(":")
     if len(parts) != 4:
-        await callback.answer("❌ Некорректное действие.", show_alert=True)
+        await localized_callback_answer(callback, "❌ Некорректное действие.", show_alert=True)
         return
     _, action, target_id_text, round_text = parts
     try:
         target_id = int(target_id_text)
         round_id = int(round_text)
     except ValueError:
-        await callback.answer("❌ Ошибка действия.", show_alert=True)
+        await localized_callback_answer(callback, "❌ Ошибка действия.", show_alert=True)
         return
 
     user_id = callback.from_user.id
@@ -3447,15 +3521,15 @@ async def night_action(callback: CallbackQuery):
                 break
 
     if game is None:
-        await callback.answer("❌ Игра не найдена.", show_alert=True)
+        await localized_callback_answer(callback, "❌ Игра не найдена.", show_alert=True)
         return
     if game["phase"] != "night" or round_id != game["round_id"]:
-        await callback.answer("❌ Это действие уже устарело.", show_alert=True)
+        await localized_callback_answer(callback, "❌ Это действие уже устарело.", show_alert=True)
         return
 
     player = game["players"].get(user_id)
     if not player or not player["alive"]:
-        await callback.answer("💀 Ты мёртв.", show_alert=True)
+        await localized_callback_answer(callback, "💀 Ты мёртв.", show_alert=True)
         return
 
     expected_action = ROLE_TO_ACTION.get(player["role"])
@@ -3463,36 +3537,36 @@ async def night_action(callback: CallbackQuery):
     if player["role"] == ROLE_DON and action in ("mafia", "don_check"):
         allowed = True
     if not allowed:
-        await callback.answer("❌ Это действие тебе недоступно.", show_alert=True)
+        await localized_callback_answer(callback, "❌ Это действие тебе недоступно.", show_alert=True)
         return
 
     if target_id == 0:
         if not game_cfg(game).get("skip_night", True):
-            await callback.answer("❌ Пропуск действия отключён.", show_alert=True)
+            await localized_callback_answer(callback, "❌ Пропуск действия отключён.", show_alert=True)
             return
         game["night_actions"][action][user_id] = None
         game.get("journalist_first", {}).pop(user_id, None)
         await safe_edit_message(callback.message, "🚫 Действие пропущено.")
-        await callback.answer("✅ Пропущено.")
+        await localized_callback_answer(callback, "✅ Пропущено.")
         await try_resolve_night(game_chat_id)
         return
 
     target = game["players"].get(target_id)
     if not target or not target["alive"]:
-        await callback.answer("❌ Игрок уже недоступен.", show_alert=True)
+        await localized_callback_answer(callback, "❌ Игрок уже недоступен.", show_alert=True)
         return
     if action in NO_SELF_ACTIONS and target_id == user_id:
-        await callback.answer("❌ Нельзя выбрать самого себя.", show_alert=True)
+        await localized_callback_answer(callback, "❌ Нельзя выбрать самого себя.", show_alert=True)
         return
     if action == "mafia" and is_mafia_role(target["role"]) and not game_cfg(game).get("friendly_fire", False):
-        await callback.answer("❌ Нельзя выбрать другого мафиози.", show_alert=True)
+        await localized_callback_answer(callback, "❌ Нельзя выбрать другого мафиози.", show_alert=True)
         return
     if action == "doctor" and target_id == user_id and player.get("self_heal_used"):
-        await callback.answer("❌ Ты уже лечил(а) себя в этой игре.", show_alert=True)
+        await localized_callback_answer(callback, "❌ Ты уже лечил(а) себя в этой игре.", show_alert=True)
         return
     if action == "detective":
         if user_id not in game.get("detective_modes", {}):
-            await callback.answer("❌ Сначала выбери: проверка или выстрел.", show_alert=True)
+            await localized_callback_answer(callback, "❌ Сначала выбери: проверка или выстрел.", show_alert=True)
             return
 
     # Journalist must choose two different living players.
@@ -3509,15 +3583,15 @@ async def night_action(callback: CallbackQuery):
                 f"📰 Первый игрок: {target['name']}\n\nТеперь выбери второго:",
                 night_keyboard(game, second_targets, "journalist"),
             )
-            await callback.answer("✅ Первый выбран.")
+            await localized_callback_answer(callback, "✅ Первый выбран.")
             return
         if target_id == first:
-            await callback.answer("❌ Нужно выбрать другого игрока.", show_alert=True)
+            await localized_callback_answer(callback, "❌ Нужно выбрать другого игрока.", show_alert=True)
             return
         game["night_actions"]["journalist"][user_id] = (first, target_id)
         first_name = get_name(game, first)
         await safe_edit_message(callback.message, f"📰 ПАРА ВЫБРАНА\n\n{first_name} ↔ {target['name']}")
-        await callback.answer("✅ Действие принято.")
+        await localized_callback_answer(callback, "✅ Действие принято.")
         await try_resolve_night(game_chat_id)
         return
 
@@ -3542,9 +3616,9 @@ async def night_action(callback: CallbackQuery):
         text = f"{ACTION_CONFIRM_TITLES[action]}\n\nИгрок: {target['name']}"
         await safe_edit_message(callback.message, text)
     if game_cfg(game).get("action_notifications", True):
-        await callback.answer("✅ Действие принято.")
+        await localized_callback_answer(callback, "✅ Действие принято.")
     else:
-        await callback.answer()
+        await localized_callback_answer(callback, )
     await try_resolve_night(game_chat_id)
 
 
@@ -3807,7 +3881,7 @@ async def resolve_night(chat_id):
             await save_users()
             saved = True
             try:
-                await send_localized_message(target_id, "🛡 ҚОРҒАНЫС ІСКЕ ҚОСЫЛДЫ!\n\nҚорғанысың сені өлімнен сақтап қалды. (Қорғаныс саны: -1)")
+                await send_localized_message(target_id, "🛡 ЗАЩИТА СРАБОТАЛА!\n\nЗащита спасла тебя от смерти. (Защита: -1)")
             except Exception:
                 pass
 
@@ -4153,14 +4227,14 @@ async def vote_player(callback: CallbackQuery):
     parts = callback.data.split(":")
 
     if len(parts) != 3:
-        await callback.answer("❌ Ошибка голосования.", show_alert=True)
+        await localized_callback_answer(callback, "❌ Ошибка голосования.", show_alert=True)
         return
 
     try:
         target_id = int(parts[1])
         round_id = int(parts[2])
     except ValueError:
-        await callback.answer("❌ Ошибка.", show_alert=True)
+        await localized_callback_answer(callback, "❌ Ошибка.", show_alert=True)
         return
 
     user_id = callback.from_user.id
@@ -4180,55 +4254,55 @@ async def vote_player(callback: CallbackQuery):
                 break
 
     if game is None:
-        await callback.answer("❌ Игра не найдена.", show_alert=True)
+        await localized_callback_answer(callback, "❌ Игра не найдена.", show_alert=True)
         return
 
     if game["phase"] != "voting":
-        await callback.answer("❌ Голосование уже закончилось.", show_alert=True)
+        await localized_callback_answer(callback, "❌ Голосование уже закончилось.", show_alert=True)
         return
 
     if round_id != game["round_id"]:
-        await callback.answer("❌ Это старое голосование.", show_alert=True)
+        await localized_callback_answer(callback, "❌ Это старое голосование.", show_alert=True)
         return
 
     player = game["players"].get(user_id)
 
     if not player or not player["alive"]:
-        await callback.answer("💀 Ты мёртв.", show_alert=True)
+        await localized_callback_answer(callback, "💀 Ты мёртв.", show_alert=True)
         return
 
     if user_id in game.get("hooked_day", set()):
-        await callback.answer("💃 Ты провёл(а) сутки с Любовницей и сегодня не можешь голосовать.", show_alert=True)
+        await localized_callback_answer(callback, "💃 Ты провёл(а) сутки с Любовницей и сегодня не можешь голосовать.", show_alert=True)
         return
 
     if user_id in game["votes"]:
-        await callback.answer("❌ Ты уже проголосовал.", show_alert=True)
+        await localized_callback_answer(callback, "❌ Ты уже проголосовал.", show_alert=True)
         return
 
     if target_id == 0:
         if not game_cfg(game).get("skip_voting", True):
-            await callback.answer("❌ Пропуск голосования отключён.", show_alert=True)
+            await localized_callback_answer(callback, "❌ Пропуск голосования отключён.", show_alert=True)
             return
         game["votes"][user_id] = 0
         await safe_edit_message(callback.message, "🚫 Ты пропустил голос.")
-        await callback.answer("✅ Ты пропустил голос.")
+        await localized_callback_answer(callback, "✅ Ты пропустил голос.")
         await try_resolve_voting(game_chat_id)
         return
 
     target = game["players"].get(target_id)
 
     if not target or not target["alive"]:
-        await callback.answer("❌ Этот игрок уже недоступен.", show_alert=True)
+        await localized_callback_answer(callback, "❌ Этот игрок уже недоступен.", show_alert=True)
         return
 
     if target_id == user_id:
-        await callback.answer("❌ Нельзя голосовать за себя.", show_alert=True)
+        await localized_callback_answer(callback, "❌ Нельзя голосовать за себя.", show_alert=True)
         return
 
     game["votes"][user_id] = target_id
 
     await safe_edit_message(callback.message, f"✅ Голос принят.\n\nТвой выбор: {target['name']}")
-    await callback.answer("✅ Голос принят.")
+    await localized_callback_answer(callback, "✅ Голос принят.")
 
     await try_resolve_voting(game_chat_id)
 
@@ -4438,12 +4512,12 @@ async def start_kamikaze_choice(chat_id, kamikaze_id):
 async def kamikaze_choice(callback: CallbackQuery):
     parts = callback.data.split(":")
     if len(parts) != 3:
-        await callback.answer("❌ Ошибка.", show_alert=True)
+        await localized_callback_answer(callback, "❌ Ошибка.", show_alert=True)
         return
     try:
         target_id = int(parts[1]); round_id = int(parts[2])
     except ValueError:
-        await callback.answer("❌ Ошибка.", show_alert=True)
+        await localized_callback_answer(callback, "❌ Ошибка.", show_alert=True)
         return
     game_chat_id = None
     game = None
@@ -4452,13 +4526,13 @@ async def kamikaze_choice(callback: CallbackQuery):
             game_chat_id, game = cid, current
             break
     if not game or game.get("phase") != "kamikaze" or game.get("round_id") != round_id:
-        await callback.answer("❌ Выбор уже закрыт.", show_alert=True)
+        await localized_callback_answer(callback, "❌ Выбор уже закрыт.", show_alert=True)
         return
     target = game["players"].get(target_id)
     if not target or not target.get("alive"):
-        await callback.answer("❌ Этот игрок уже недоступен.", show_alert=True)
+        await localized_callback_answer(callback, "❌ Этот игрок уже недоступен.", show_alert=True)
         return
-    await callback.answer("💣 Выбор принят.")
+    await localized_callback_answer(callback, "💣 Выбор принят.")
     await safe_edit_message(callback.message, f"💣 Ты забираешь с собой: {target['name']}")
     await finish_kamikaze_choice(game_chat_id, target_id)
 
@@ -4667,13 +4741,13 @@ async def status_command(message: Message):
     chat_id = message.chat.id
 
     if chat_id not in games:
-        await message.answer("❌ Сейчас нет активной игры.")
+        await localized_message_answer(message, "❌ Сейчас нет активной игры.")
         return
 
     game = games[chat_id]
 
     if not game["started"]:
-        await message.answer(await localize_game_text(game, lobby_text(game)), parse_mode="HTML")
+        await localized_message_answer(message, await localize_game_text(game, lobby_text(game)), parse_mode="HTML")
         return
 
     text = (
@@ -4686,7 +4760,7 @@ async def status_command(message: Message):
     for player in alive_players(game):
         text += f"• {player['name']}\n"
 
-    await message.answer(text)
+    await localized_message_answer(message, text)
 
 
 
@@ -4698,34 +4772,34 @@ async def game_alias(message: Message):
 @dp.message(Command("stop"))
 async def stop_game_command(message: Message):
     if message.chat.type not in ["group", "supergroup"]:
-        await message.answer("❌ Команда доступна только в группе.")
+        await localized_message_answer(message, "❌ Команда доступна только в группе.")
         return
     game = games.get(message.chat.id)
     if not game:
-        await message.answer("❌ Активной игры нет.")
+        await localized_message_answer(message, "❌ Активной игры нет.")
         return
     can_cancel = message.from_user.id == game["creator_id"]
     if game_cfg(game).get("moderator_features", True):
         can_cancel = can_cancel or await is_settings_admin(message.chat.id, message.from_user.id)
     if not can_cancel:
-        await message.answer("❌ Остановить игру может создатель или администратор.")
+        await localized_message_answer(message, "❌ Остановить игру может создатель или администратор.")
         return
     await cancel_timer(game)
     del games[message.chat.id]
-    await message.answer("❌ Игра остановлена.")
+    await localized_message_answer(message, "❌ Игра остановлена.")
 
 
 @dp.message(Command("cancel"))
 async def leave_current_game_command(message: Message):
     """Leave the current game without cancelling it for everybody else."""
     if message.chat.type not in ("group", "supergroup"):
-        await message.answer("❌ /cancel нужно использовать в группе с текущей игрой.")
+        await localized_message_answer(message, "❌ /cancel нужно использовать в группе с текущей игрой.")
         return
 
     chat_id = message.chat.id
     game = games.get(chat_id)
     if not game or message.from_user.id not in game.get("players", {}):
-        await message.answer("❌ Ты не участвуешь в текущей игре.")
+        await localized_message_answer(message, "❌ Ты не участвуешь в текущей игре.")
         return
 
     user_id = message.from_user.id
@@ -4737,15 +4811,15 @@ async def leave_current_game_command(message: Message):
         if not game["players"]:
             await cancel_timer(game)
             del games[chat_id]
-            await message.answer("🚪 Ты вышел из игры. Лобби закрыто, потому что игроков не осталось.")
+            await localized_message_answer(message, "🚪 Ты вышел из игры. Лобби закрыто, потому что игроков не осталось.")
             return
         if was_creator:
             game["creator_id"] = next(iter(game["players"]))
-        await message.answer(f"🚪 {esc(message.from_user.full_name)} вышел(а) из текущей игры.")
+        await localized_message_answer(message, f"🚪 {esc(message.from_user.full_name)} вышел(а) из текущей игры.")
         return
 
     if not player.get("alive"):
-        await message.answer("💀 Ты уже выбыл из этой игры.")
+        await localized_message_answer(message, "💀 Ты уже выбыл из этой игры.")
         return
 
     player["alive"] = False
@@ -4754,7 +4828,7 @@ async def leave_current_game_command(message: Message):
         await set_member_muted(chat_id, user_id, True)
     await promote_sergeant_if_needed(game)
     await promote_mafia_if_needed(game)
-    await message.answer(f"🚪 {esc(player['name'])} покинул(а) текущую игру.")
+    await localized_message_answer(message, f"🚪 {esc(player['name'])} покинул(а) текущую игру.")
     await check_winner(chat_id)
 
 
@@ -4811,11 +4885,11 @@ async def extend_registration_command(message: Message):
 @dp.message(Command("top"))
 async def top_command(message: Message):
     if message.chat.type not in ("group", "supergroup"):
-        await message.answer("❌ /top показывает рейтинг конкретной группы.")
+        await localized_message_answer(message, "❌ /top показывает рейтинг конкретной группы.")
         return
     rows = await weekly_top(message.chat.id, 10)
     if not rows:
-        await message.answer(
+        await localized_message_answer(message, 
             "🏆 Лучшие игроки недели:\n\n"
             "Пока за последние 7 дней в этой группе нет записанных побед."
         )
@@ -4834,7 +4908,7 @@ async def top_command(message: Message):
 @dp.message(Command("balance"))
 async def chat_balance_command(message: Message):
     if message.chat.type not in ("group", "supergroup"):
-        await message.answer("❌ Баланс кристаллов привязан к группе.")
+        await localized_message_answer(message, "❌ Баланс кристаллов привязан к группе.")
         return
     diamonds = await get_chat_diamonds(message.chat.id)
     await send_localized_message(message.chat.id, f"Баланс чата: 💎 {diamonds}")
@@ -4843,7 +4917,7 @@ async def chat_balance_command(message: Message):
 @dp.message(Command("give"))
 async def give_chat_diamonds_command(message: Message):
     if message.chat.type not in ("group", "supergroup"):
-        await message.answer("❌ /give работает только в группе.")
+        await localized_message_answer(message, "❌ /give работает только в группе.")
         return
 
     # Also accept /give 100 as a shortcut, while keeping the requested two-step flow.
@@ -4877,9 +4951,9 @@ async def help_command(message: Message):
             reply_markup=main_menu_keyboard(user_id),
         )
         if message.chat.type in ("group", "supergroup"):
-            await message.answer("📩 Помощь отправлена тебе в личный чат с ботом.")
+            await localized_message_answer(message, "📩 Помощь отправлена тебе в личный чат с ботом.")
     except Exception:
-        await message.answer(
+        await localized_message_answer(message, 
             "❌ Не могу написать тебе в личку. Сначала открой бота в личных сообщениях и нажми /start."
         )
 
@@ -5019,11 +5093,11 @@ async def game_text_guard(message: Message):
     if pending_chat_id is not None and message.chat.id == pending_chat_id:
         raw = (message.text or "").strip().replace(" ", "")
         if not raw.isdigit():
-            await message.answer("❌ Напиши только число, например: 100")
+            await localized_message_answer(message, "❌ Напиши только число, например: 100")
             return
         amount = int(raw)
         if amount <= 0 or amount > 1_000_000_000:
-            await message.answer("❌ Количество должно быть от 1 до 1 000 000 000.")
+            await localized_message_answer(message, "❌ Количество должно быть от 1 до 1 000 000 000.")
             return
         pending_chat_give.pop(message.from_user.id, None)
         balance = await add_chat_diamonds(message.chat.id, amount)
