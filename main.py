@@ -3329,9 +3329,8 @@ async def night_phase(chat_id):
     game = games[chat_id]
     await cancel_timer(game)
 
-    # Hooker's previous victim is released only when the next night starts.
+    # Release the previous Hooker block, then immediately close the group chat.
     await clear_expired_hooker_block(chat_id, game)
-
     game["phase"] = "night"
     game["round_id"] += 1
     current_round = game["round_id"]
@@ -3343,32 +3342,51 @@ async def night_phase(chat_id):
     game["detective_modes"] = {}
     game["journalist_first"] = {}
 
-    await send_night_banner(chat_id, game)
-    await send_alive_roster(chat_id, game, int(game_cfg(game)["timings"].get("night", NIGHT_TIME)))
-    await send_night_role_announcements(chat_id, game)
+    # IMPORTANT: mute first so nobody can talk after night begins.
     await apply_night_mutes(chat_id, game)
 
+    # Send PRIVATE action buttons BEFORE decorative/public night announcements.
+    # Use bot.send_message directly here: send_localized_message can wait for the
+    # online translator and, with many players, delay night buttons for a long time.
     for action in NIGHT_ACTION_ORDER:
-        actor_ids = expected_actors(game, action)
+        actor_ids = [pid for pid in expected_actors(game, action) if pid is not None]
         if not actor_ids:
             continue
         title, prompt = ACTION_PROMPTS[action]
         for actor_id in actor_ids:
             try:
                 if action == "detective":
-                    await send_localized_message(
+                    await bot.send_message(
                         actor_id,
                         "🕵️ КОМИССАР КАТТАНИ\n\nЧто ты сделаешь этой ночью?",
                         reply_markup=detective_mode_keyboard(game),
                     )
                     continue
+
                 targets = action_targets(game, action, actor_id)
+                # Even if there are no legal targets, send a visible message instead
+                # of silently doing nothing.
                 if targets:
-                    await send_localized_message(
-                        actor_id, f"{title}\n\n{prompt}", reply_markup=night_keyboard(game, targets, action)
+                    await bot.send_message(
+                        actor_id,
+                        f"{title}\n\n{prompt}",
+                        reply_markup=night_keyboard(game, targets, action),
                     )
-            except Exception:
-                pass
+                else:
+                    await bot.send_message(
+                        actor_id,
+                        f"{title}\n\nНет доступных целей этой ночью.",
+                    )
+                    game["night_actions"][action][actor_id] = None
+            except Exception as e:
+                # Do not swallow the error silently. Render logs will now show exactly
+                # which player's private night menu failed and why.
+                print(f"[NIGHT ACTION SEND ERROR] chat={chat_id} user={actor_id} action={action}: {e!r}")
+
+    # Public night presentation comes after players already have their controls.
+    await send_night_banner(chat_id, game)
+    await send_alive_roster(chat_id, game, int(game_cfg(game)["timings"].get("night", NIGHT_TIME)))
+    await send_night_role_announcements(chat_id, game)
 
     await try_resolve_night(chat_id)
     if chat_id in games and games[chat_id]["phase"] == "night":
@@ -4895,7 +4913,19 @@ async def game_media_guard(message: Message):
 
 @dp.message(F.text)
 async def game_text_guard(message: Message):
-    # Command handlers are registered above this one and get first chance.
+    # During the night absolutely no group text is allowed from silenced players,
+    # including slash commands. Delete first, before any other fallback logic.
+    if message.chat.type in ("group", "supergroup"):
+        game = games.get(message.chat.id)
+        if game and game.get("started") and should_silence_sender(game, message.from_user.id):
+            try:
+                await message.delete()
+            except Exception:
+                pass
+            await set_member_muted(message.chat.id, message.from_user.id, True)
+            return
+
+    # Outside forced silence, command handlers registered above get first chance.
     if message.text and message.text.startswith("/"):
         return
 
