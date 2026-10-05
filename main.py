@@ -3613,8 +3613,22 @@ async def night_action(callback: CallbackQuery):
 
     game["night_actions"][action][user_id] = target_id
 
-    # The group sees this only now, because the player really acted.
-    await announce_night_action_once(game, action)
+    # Любовница: атмосферное сообщение появляется сразу после её выбора.
+    # Оно НЕ означает, что блокировка гарантированно сработает:
+    # если Любовницу этой же ночью убьют, её эффект позже отменится в resolve_night.
+    if action == "hooker":
+        try:
+            await send_localized_message(
+                game_chat_id,
+                '"Ты со мною забудь обо всём...", 💃🏼'
+            )
+        except Exception:
+            pass
+
+    # The group sees role-action announcements only after a real choice.
+    # Hooker has her own exact atmospheric line above, so don't duplicate it.
+    if action != "hooker":
+        await announce_night_action_once(game, action)
 
     if action == "mafia":
         await safe_edit_message(
