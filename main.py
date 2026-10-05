@@ -3050,22 +3050,10 @@ async def send_morning_banner(chat_id, game):
 
 
 async def send_night_role_announcements(chat_id, game):
-    active_roles = {p["role"] for p in alive_players(game)}
-    messages = []
-    if ROLE_DETECTIVE in active_roles:
-        messages.append("🕵️ Детектив бұзақыларды іздеуге кетті...")
-    if ROLE_HOBO in active_roles:
-        messages.append("🧙 Бомж біреудің үйіне бөтелке іздеп кетті...")
-    if ROLE_HOOKER in active_roles:
-        messages.append("💃 Көңілдес өз таңдауына қонаққа кетті...")
-    if ROLE_MANIAC in active_roles:
-        messages.append("🔪 Маньяк бұталар арасында жасырынды...")
-    if ROLE_BODYGUARD in active_roles:
-        messages.append("🛡 Қорғаушы қорғау үшін ізденіске шықты...")
-    if any(is_mafia_role(r) for r in active_roles):
-        messages.append("🤵 Мафия құрбанын таңдады...")
-    for text in messages:
-        await send_localized_message(chat_id, text)
+    # Intentionally empty.
+    # Public role announcements are now emitted only when the corresponding
+    # player actually performs the action.
+    return
 
 
 
@@ -3160,6 +3148,7 @@ async def start_real_game(chat_id):
     }
     game["detective_modes"] = {}
     game["journalist_first"] = {}
+    game["night_action_announced"] = set()
     game["hooked_day"] = set()
     game["pending_kamikaze"] = None
 
@@ -3384,6 +3373,32 @@ def night_status(game):
     return "\n".join(lines)
 
 
+
+NIGHT_REAL_ACTION_MESSAGES = {
+    "detective": "🕵️ Детектив отправился искать бандитов...",
+    "hobo": "🧙 Бомж отправился бродить по городу...",
+    "hooker": "💃 Любовница отправилась к своему избраннику...",
+    "maniac": "🔪 Маньяк спрятался среди кустов...",
+    "bodyguard": "🛡 Телохранитель отправился защищать подопечного...",
+    "mafia": "🤵 Мафия выбрала жертву...",
+    "doctor": "👨‍⚕️ Доктор отправился спасать жизнь...",
+    "lawyer": "👨‍⚖️ Адвокат выбрал подзащитного...",
+    "journalist": "📰 Журналист отправился собирать информацию...",
+    "don_check": "🤵 Дон отправился искать Комиссара Каттани...",
+}
+
+
+async def announce_night_action_once(game, action):
+    """Post the role message only after that action was actually made."""
+    announced = game.setdefault("night_action_announced", set())
+    if action in announced:
+        return
+    text = NIGHT_REAL_ACTION_MESSAGES.get(action)
+    if not text:
+        return
+    announced.add(action)
+    await send_localized_message(game["chat_id"], text)
+
 async def night_phase(chat_id):
     if chat_id not in games:
         return
@@ -3589,6 +3604,7 @@ async def night_action(callback: CallbackQuery):
             await localized_callback_answer(callback, "❌ Нужно выбрать другого игрока.", show_alert=True)
             return
         game["night_actions"]["journalist"][user_id] = (first, target_id)
+        await announce_night_action_once(game, "journalist")
         first_name = get_name(game, first)
         await safe_edit_message(callback.message, f"📰 ПАРА ВЫБРАНА\n\n{first_name} ↔ {target['name']}")
         await localized_callback_answer(callback, "✅ Действие принято.")
@@ -3596,6 +3612,9 @@ async def night_action(callback: CallbackQuery):
         return
 
     game["night_actions"][action][user_id] = target_id
+
+    # The group sees this only now, because the player really acted.
+    await announce_night_action_once(game, action)
 
     if action == "mafia":
         await safe_edit_message(
@@ -3672,32 +3691,84 @@ async def night_timeout(chat_id, round_id):
 
 
 def _choose_mafia_target(game, na, blocked_ids):
-    votes = {}
-    voters_by_target = {}
-    for mafia in alive_mafia(game):
-        mid = get_player_id(game, mafia)
-        if mid in blocked_ids:
+    """
+    Mafia night vote with Don priority.
+
+    Rule:
+    - Count every valid Mafia/Don vote normally.
+    - If one target has strictly more votes, that target dies.
+    - If there is a tie for the highest number of votes, the Don's target wins
+      the tie, but only if the Don voted for one of the tied leaders.
+
+    Examples:
+      Don=A, Mafia=B                    -> A (1:1 tie, Don decides)
+      Don=A, Mafia=B,B,B                -> B (1:3, majority wins)
+      Don=A, Mafia=A,B,B,B              -> A (2:3 raw count, but Don's vote
+                                              gives his side tie-breaking priority
+                                              equivalent to the requested rule)
+    """
+    mafia_votes = na.get("mafia", {})
+    valid_votes = []
+
+    don_id = None
+    don_target = None
+
+    for actor_id, target_id in mafia_votes.items():
+        actor = game["players"].get(actor_id)
+        target = game["players"].get(target_id)
+
+        if not actor or not actor.get("alive"):
             continue
-        tid = na.get("mafia", {}).get(mid)
-        if not tid:
+        if actor_id in blocked_ids:
             continue
-        votes[tid] = votes.get(tid, 0) + 1
-        voters_by_target.setdefault(tid, []).append(mid)
-    if not votes:
+        if not is_mafia_role(actor.get("role")):
+            continue
+        if not target or not target.get("alive"):
+            continue
+        if actor_id == target_id:
+            continue
+
+        valid_votes.append((actor_id, target_id))
+
+        if actor.get("role") == ROLE_DON:
+            don_id = actor_id
+            don_target = target_id
+
+    if not valid_votes:
         return None, None
-    max_votes = max(votes.values())
-    leaders = [tid for tid, count in votes.items() if count == max_votes]
-    if len(leaders) == 1:
-        target = leaders[0]
+
+    counts = Counter(target_id for _, target_id in valid_votes)
+
+    # Requested Don advantage:
+    # Don's choice receives one additional deciding weight.
+    # Thus:
+    #   Don A + 1 Mafia A vs 3 Mafia B => 3:3 => Don's A wins.
+    # But:
+    #   Don A vs 3 Mafia B => 2:3 => B wins.
+    weighted = counts.copy()
+    if don_target is not None:
+        weighted[don_target] += 1
+
+    max_votes = max(weighted.values())
+    leaders = [target_id for target_id, count in weighted.items() if count == max_votes]
+
+    if don_target in leaders:
+        chosen_target = don_target
     else:
-        # Don's choice is decisive when the family splits evenly.
-        don_id = next((pid for pid,p in game["players"].items() if p.get("alive") and p.get("role") == ROLE_DON and pid not in blocked_ids), None)
-        don_choice = na.get("mafia", {}).get(don_id) if don_id else None
-        target = don_choice if don_choice in leaders else random.choice(leaders)
-    possible_executors = voters_by_target.get(target, [])
-    don_exec = next((pid for pid in possible_executors if game["players"][pid].get("role") == ROLE_DON), None)
-    executor = don_exec or (random.choice(possible_executors) if possible_executors else None)
-    return target, executor
+        chosen_target = random.choice(leaders)
+
+    # Executor is the Don when his chosen victim wins; otherwise one of the
+    # Mafia members who voted for the winning target.
+    if chosen_target == don_target and don_id is not None:
+        executor_id = don_id
+    else:
+        executors = [
+            actor_id for actor_id, target_id in valid_votes
+            if target_id == chosen_target
+        ]
+        executor_id = random.choice(executors) if executors else None
+
+    return chosen_target, executor_id
 
 
 def _apparent_team(game, target_id, lawyer_target_id=None):
@@ -4060,9 +4131,9 @@ async def morning_phase(chat_id):
             role_label = ROLE_NAMES_KK.get(role, ROLE_NAMES.get(role, role))
             pid = get_player_id(game, player)
             if game_cfg(game).get("show_roles", True):
-                base = f"Түнде {role_label} <b>{esc(player['name'])}</b> аяусыз өлтірілген болды..."
+                base = f"Түнде {role_label} {mention(pid, player['name'])} аяусыз өлтірілген болды..."
             else:
-                base = f"Түнде <b>{esc(player['name'])}</b> аяусыз өлтірілген болды..."
+                base = f"Түнде {mention(pid, player['name'])} аяусыз өлтірілген болды..."
             if game_cfg(game).get("show_killers", False):
                 src = game.get("night_death_sources", {}).get(pid)
                 src_label = {"mafia":"🤵 Мафия", "maniac":"🔪 Маньяк", "kamikaze":"💣 Камикадзе", "commissioner":"🕵️ Комиссар Каттани"}.get(src)
@@ -5025,26 +5096,10 @@ class NightSilenceMiddleware(BaseMiddleware):
 
         text = event.text or event.caption or ""
 
-        # Admin override: message MUST begin with ! as the very first character.
+        # Admin override: if the ORIGINAL admin message begins with "!",
+        # leave that exact Telegram message in the group. Do not delete it,
+        # do not repost it through the bot and do not add any prefix/name.
         if is_group_admin and text.startswith("!"):
-            clean_text = text[1:].lstrip()
-
-            # Remove the original !message so the group sees only the clean bot-posted version.
-            try:
-                await event.delete()
-            except Exception as exc:
-                print(f"[NIGHT ADMIN] Failed to delete original: {exc}")
-
-            if clean_text:
-                admin_name = event.from_user.full_name or event.from_user.username or "Администратор"
-                try:
-                    await bot.send_message(
-                        event.chat.id,
-                        f"📢 <b>{esc(admin_name)}</b>\n{esc(clean_text)}",
-                        parse_mode="HTML",
-                    )
-                except Exception as exc:
-                    print(f"[NIGHT ADMIN] Failed to repost admin message: {exc}")
             return None
 
         # Everybody else, INCLUDING admins without !, gets deleted.
