@@ -8,7 +8,7 @@ import re
 from pathlib import Path
 
 
-from aiogram import Bot, Dispatcher, F
+from aiogram import Bot, Dispatcher, F, BaseMiddleware
 from aiogram.filters import Command
 from aiogram.types import (
     Message,
@@ -99,7 +99,7 @@ ROLE_NAMES = {
     ROLE_HOOKER: "💃 Любовница",
     ROLE_LAWYER: "👨‍⚖️ Адвокат",
     ROLE_SUICIDE: "🤦 Самоубийца",
-    ROLE_HOBO: "🧟 Бомж",
+    ROLE_HOBO: "🧙 Бомж",
     ROLE_LUCKY: "🤞 Счастливчик",
     ROLE_KAMIKAZE: "💣 Камикадзе",
     ROLE_JOURNALIST: "📰 Журналист",
@@ -242,7 +242,7 @@ async def ensure_language_pack(lang):
     sources.extend(MISC_OPTIONS.values() if "MISC_OPTIONS" in globals() else [])
     sources.extend(BOOL_DESCRIPTIONS.values() if "BOOL_DESCRIPTIONS" in globals() else [])
     sources.extend([
-        "🎭 Роль", "🎩 Дон ищет 🕵️ Комиссара Каттани", "🔀 Порядок ролей",
+        "🎭 Роль", "🤵 Дон ищет 🕵️ Комиссара Каттани", "🔀 Порядок ролей",
         "♻️ Сбросить порядок", "Авто", "Выберите количество мафии.",
         "Чем выше роль в списке, тем раньше она появится в партии. На малом составе выпадают только первые.",
         "⬆️/⬇️ — поменять роль местами с соседом.",
@@ -334,7 +334,7 @@ ROLE_SETTING_LABELS = {
     ROLE_DETECTIVE: "🕵️ Комиссар Каттани", ROLE_DOCTOR: "👨‍⚕️ Доктор",
     ROLE_SUICIDE: "🤦 Самоубийца", ROLE_HOOKER: "💃 Любовница",
     ROLE_MANIAC: "🔪 Маньяк", ROLE_HOBO: "🧙 Бомж", ROLE_SERGEANT: "👮 Сержант",
-    ROLE_LAWYER: "👨‍💼 Адвокат", ROLE_LUCKY: "🤞 Счастливчик",
+    ROLE_LAWYER: "👨‍⚖️ Адвокат", ROLE_LUCKY: "🤞 Счастливчик",
     ROLE_KAMIKAZE: "💣 Камикадзе", ROLE_JOURNALIST: "📰 Журналист",
     ROLE_BODYGUARD: "🛡 Телохранитель", ROLE_MAYOR: "🏛 Мэр",
 }
@@ -510,7 +510,7 @@ async def promote_sergeant_if_needed(game):
             try:
                 await send_localized_message(
                     pid,
-                    "👮➡️🕵️ Комиссар Каттани погиб. Ты повышен по службе и теперь новый Комиссар Каттани."
+                    "Теперь ты Комиссар Каттани"
                 )
             except Exception:
                 pass
@@ -530,17 +530,15 @@ async def promote_mafia_if_needed(game):
         return None
     new_don_id, new_don = random.choice(candidates)
     new_don["role"] = ROLE_DON
-    try:
-        await send_localized_message(
-            new_don_id,
-            "🤵 Ты стал новым Доном. Теперь ты руководишь семьёй и можешь искать Комиссара."
-        )
-    except Exception:
-        pass
-    try:
-        await send_localized_message(game["chat_id"], "🤵 Мафия выбрала нового Дона.")
-    except Exception:
-        pass
+    for mafia_id, mafia_player in game["players"].items():
+        if mafia_player.get("alive") and is_mafia_role(mafia_player.get("role")):
+            try:
+                await send_localized_message(
+                    mafia_id,
+                    f"{new_don['name']} - новый Дон"
+                )
+            except Exception:
+                pass
     return new_don_id
 
 
@@ -582,7 +580,7 @@ def settings_roles_keyboard(chat_id):
         label=ui_label(lang, ROLE_SETTING_LABELS[role])
         b.button(text=f"{ui_label(lang, '🎭 Роль')} {label}", callback_data=f"st:role:{role}:{chat_id}")
         if role == ROLE_SERGEANT:
-            b.button(text=ui_label(lang, "🎩 Дон ищет 🕵️ Комиссара Каттани"), callback_data=f"st:doncheck:{chat_id}")
+            b.button(text=ui_label(lang, "🤵 Дон ищет 🕵️ Комиссара Каттани"), callback_data=f"st:doncheck:{chat_id}")
     b.button(text=ui_label(lang, "🔀 Порядок ролей"), callback_data=f"st:roleorder:{chat_id}")
     b.button(text=stx(lang,"back"), callback_data=f"st:home:{chat_id}")
     b.adjust(1)
@@ -1736,66 +1734,22 @@ def get_roles(count, cfg=None):
 
 
 ROLE_DESCRIPTIONS_RU = {
-    ROLE_DON: (
-        "Ты — Дон мафии.\n\n"
-        "Каждую ночь вместе с остальной мафией выбирай жертву.\n\n"
-        "Твой голос решающий, если мафия не смогла договориться о жертве."
-    ),
-    ROLE_MAFIA: (
-        "Ты в команде мафии.\n\n"
-        "Каждую ночь выбирай игрока для убийства вместе с другими мафиози.\n\n"
-        "Цель: уничтожить мирных."
-    ),
-    ROLE_DETECTIVE: (
-        "Каждую ночь проверяй одного игрока.\n\n"
-        "Каждую ночь выбери: проверить одного игрока и узнать его роль или выстрелить в него."
-    ),
-    ROLE_SERGEANT: (
-        "Ты — помощник Комиссара Каттани.\n\n"
-        "Ты узнаёшь результаты всех проверок Комиссара, а после его гибели повышаешься по службе и становишься новым Комиссаром."
-    ),
-    ROLE_DOCTOR: (
-        "Каждую ночь выбирай игрока для лечения.\n\n"
-        "Если этого игрока попытаются убить — он выживет. Себя можно лечить только один раз за игру."
-    ),
-    ROLE_MANIAC: (
-        "Ты маньяк.\n\n"
-        "Каждую ночь независимо от мафии выбирай жертву.\n\n"
-        "Цель: остаться единственным выжившим в игре."
-    ),
-    ROLE_HOOKER: (
-        "Каждую ночь выбирай игрока, чтобы отвлечь его.\n\n"
-        "Если ты сама переживёшь ночь, выбранный игрок бездействует всю ночь и весь следующий день, включая голосование."
-    ),
-    ROLE_LAWYER: (
-        "Каждую ночь выбери подзащитного. Ты играешь на стороне мафии, но не знаешь её участников.\n\n"
-        "Если Комиссар проверит твоего подзащитного, он увидит его мирным."
-    ),
-    ROLE_SUICIDE: (
-        "У тебя нет ночных действий.\n\n"
-        "Твоя цель — быть исключённым голосованием днём. Если это произойдёт — ты побеждаешь."
-    ),
-    ROLE_HOBO: (
-        "Каждую ночь выбери игрока, за которым будешь наблюдать.\n\n"
-        "Ты узнаешь имена тех, кто действительно приходил к нему этой ночью, но не их роли."
-    ),
-    ROLE_LUCKY: (
-        "Ты мирный житель, которому иногда невероятно везёт.\n\n"
-        "При каждом покушении у тебя есть шанс выжить."
-    ),
-    ROLE_KAMIKAZE: (
-        "Если тебя повесят на дневном голосовании, перед смертью ты сам выберешь одного живого игрока и заберёшь его с собой."
-    ),
-    ROLE_JOURNALIST: (
-        "Каждую ночь выбери двух живых игроков.\n\n"
-        "Ты узнаешь только одно: они играют за одну команду или за разные. Их роли останутся тайной."
-    ),
-    ROLE_BODYGUARD: (
-        "Каждую ночь выбери игрока для охраны. Если на него нападут, ты примешь удар на себя."
-    ),
-    ROLE_MAYOR: (
-        "Ты — Мэр. Днём твой голос на голосовании считается за два."
-    ),
+    ROLE_TOWNIE: "Твоя задача вычислить мафию и на городском собрании линчевать виновных.",
+    ROLE_DON: "Твоя задача руководить мафией, подчинять семью своей воле и уничтожать всех, кто стоит на пути.",
+    ROLE_MAFIA: "Твоя задача подчиняться Дону и убивать всех, кто стоит на твоём пути. Однажды ты тоже сможешь стать Доном.",
+    ROLE_DETECTIVE: "Главный городской защитник и гроза мафии...",
+    ROLE_SERGEANT: "Помощник комиссара Каттани. Он будет информировать тебя о своих действиях и держать в курсе событий. Если комиссар погибнет - ты займёшь его место.",
+    ROLE_DOCTOR: "Тебе решать кого спасти этой ночью...",
+    ROLE_MANIAC: "Все вокруг должны умереть, кроме тебя, конечно :)",
+    ROLE_HOOKER: "Тебе нужно выжить в этом суровом мире. Используй свои навыки, чтобы обезвредить любого персонажа на одни сутки :)",
+    ROLE_LAWYER: "Ты играешь на стороне мафии. Защищай выбранного игрока от проверки Комиссара.",
+    ROLE_SUICIDE: "Твоя цель - добиться того, чтобы город линчевал тебя на дневном голосовании.",
+    ROLE_HOBO: "Ночью наблюдай за выбранным игроком и узнавай, кто приходил к нему.",
+    ROLE_LUCKY: "Твоя задача вычислить мафию и на городском собрании линчевать засранцев. Если повезёт, при покушении ты останешься жив.",
+    ROLE_KAMIKAZE: "Днём и ночью ты обычный мирный житель, но если тебя попытаются повесить, то ты сможешь выбрать кого из игроков забрать с собой в могилу.",
+    ROLE_JOURNALIST: "Ночью сравнивай двух игроков и узнавай, играют ли они на одной стороне.",
+    ROLE_BODYGUARD: "Ночью защищай выбранного игрока. Если на него нападут, ты примешь удар на себя.",
+    ROLE_MAYOR: "На дневном голосовании твой голос считается за два."
 }
 
 ROLE_DESCRIPTIONS_EN = {
@@ -1946,17 +1900,17 @@ ROLE_DESCRIPTION_DEFAULT = {
 }
 
 ROLE_NAMES_EN = {
-    ROLE_TOWNIE: "👨🏼 Townsfolk",
-    ROLE_DON: "🤵🏻 Don",
-    ROLE_MAFIA: "🤵🏼 Mafia",
+    ROLE_TOWNIE: "👱 Townsfolk",
+    ROLE_DON: "🤵 Don",
+    ROLE_MAFIA: "👱 Mafia",
     ROLE_DETECTIVE: "🕵️ Commissioner Cattani",
-    ROLE_SERGEANT: "👮🏼‍♂️ Sergeant",
-    ROLE_DOCTOR: "👨🏼‍⚕️ Doctor",
+    ROLE_SERGEANT: "👮 Sergeant",
+    ROLE_DOCTOR: "👨‍⚕️ Doctor",
     ROLE_MANIAC: "🔪 Maniac",
     ROLE_HOOKER: "💃 Escort",
-    ROLE_LAWYER: "👨🏼‍💼 Lawyer",
-    ROLE_SUICIDE: "🤦🏼‍♂️ Suicidal",
-    ROLE_HOBO: "🧙🏼‍♂️ Hobo",
+    ROLE_LAWYER: "👨‍⚖️ Lawyer",
+    ROLE_SUICIDE: "🤦 Suicidal",
+    ROLE_HOBO: "🧙 Hobo",
     ROLE_LUCKY: "🤞 Lucky One",
     ROLE_KAMIKAZE: "💣 Kamikaze",
     ROLE_JOURNALIST: "📰 Journalist",
@@ -1965,17 +1919,17 @@ ROLE_NAMES_EN = {
 }
 
 ROLE_NAMES_KK = {
-    ROLE_TOWNIE: "👨🏼 Бейбіт тұрғын",
-    ROLE_DON: "🤵🏻 Дон",
-    ROLE_MAFIA: "🤵🏼 Мафия",
+    ROLE_TOWNIE: "👱 Бейбіт тұрғын",
+    ROLE_DON: "🤵 Дон",
+    ROLE_MAFIA: "👱 Мафия",
     ROLE_DETECTIVE: "🕵️ Комиссар Каттани",
-    ROLE_SERGEANT: "👮🏼‍♂️ Сержант",
-    ROLE_DOCTOR: "👨🏼‍⚕️ Дәрігер",
+    ROLE_SERGEANT: "👮 Сержант",
+    ROLE_DOCTOR: "👨‍⚕️ Дәрігер",
     ROLE_MANIAC: "🔪 Маньяк",
     ROLE_HOOKER: "💃 Көңілдес",
-    ROLE_LAWYER: "👨🏼‍💼 Қорғаушы",
-    ROLE_SUICIDE: "🤦🏼‍♂️ Суицид",
-    ROLE_HOBO: "🧙🏼‍♂️ Бомж",
+    ROLE_LAWYER: "👨‍⚖️ Қорғаушы",
+    ROLE_SUICIDE: "🤦 Суицид",
+    ROLE_HOBO: "🧙 Бомж",
     ROLE_LUCKY: "🤞 Жолы болғыш",
     ROLE_KAMIKAZE: "💣 Камикадзе",
     ROLE_JOURNALIST: "📰 Журналист",
@@ -3159,24 +3113,57 @@ async def start_real_game(chat_id):
         try:
             await send_localized_message(
                 player_id,
-                f"{t(player_id, 'your_role_title')}\n\n"
-                f"{role_name(player['role'], player_lang)}\n\n"
-                f"{role_description(player['role'], player_lang)}"
+                f"<b>Ты - {ROLE_NAMES.get(player['role'], player['role']).split(' ', 1)[-1]}!</b>\n"
+                f"{ROLE_DESCRIPTIONS_RU.get(player['role'], role_description(player['role'], 'ru'))}",
+                parse_mode="HTML"
             )
         except Exception:
             pass
 
-    # Mafia family knows each other. Lawyer is mafia-aligned but intentionally does not see this list.
+    # Mafia and Don see the whole family.
     mafia_members = [
-        (pid, p) for pid, p in game["players"].items() if is_mafia_role(p.get("role"))
+        (pid, p) for pid, p in game["players"].items()
+        if is_mafia_role(p.get("role"))
     ]
     if len(mafia_members) > 1:
-        family_text = "🤵 МАФИОЗНАЯ СЕМЬЯ\n\n" + "\n".join(
-            f"• {p['name']} — {ROLE_NAMES.get(p['role'], p['role'])}" for pid, p in mafia_members
-        )
         for pid, _ in mafia_members:
+            allies = [
+                f"{p['name']} - {'Дон' if p['role'] == ROLE_DON else 'Мафия'}"
+                for other_id, p in mafia_members if other_id != pid
+            ]
+            if allies:
+                try:
+                    await send_localized_message(
+                        pid,
+                        "<b>Запомни своих союзников:</b>\n" + "\n".join(allies),
+                        parse_mode="HTML",
+                    )
+                except Exception:
+                    pass
+
+    # Commissioner and Sergeant know each other.
+    detectives = [(pid, p) for pid, p in game["players"].items() if p.get("role") == ROLE_DETECTIVE]
+    sergeants = [(pid, p) for pid, p in game["players"].items() if p.get("role") == ROLE_SERGEANT]
+    for did, _ in detectives:
+        if sergeants:
             try:
-                await send_localized_message(pid, family_text)
+                await send_localized_message(
+                    did,
+                    "<b>Запомни своих союзников:</b>\n" +
+                    "\n".join(f"{p['name']} - Сержант" for _, p in sergeants),
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
+    for sid, _ in sergeants:
+        if detectives:
+            try:
+                await send_localized_message(
+                    sid,
+                    "<b>Запомни своих союзников:</b>\n" +
+                    "\n".join(f"{p['name']} - Комиссар Каттани" for _, p in detectives),
+                    parse_mode="HTML",
+                )
             except Exception:
                 pass
 
@@ -3212,12 +3199,12 @@ NIGHT_ACTION_ORDER = [
 ]
 
 ACTION_PROMPTS = {
-    "mafia": ("🔫 МАФИЯ", "Выберите жертву:"),
-    "doctor": ("👨‍⚕️ ДОКТОР", "Кого ты хочешь спасти?"),
-    "detective": ("🕵️ КОМИССАР КАТТАНИ", "Кого выбрать?"),
-    "don_check": ("🎩 ДОН", "Кого проверить: не Комиссар Каттани ли он?"),
-    "maniac": ("🔪 МАНЬЯК", "Выбери свою жертву:"),
-    "hooker": ("💃 ЛЮБОВНИЦА", "Кого ты хочешь отвлечь этой ночью?"),
+    "mafia": ("🤵 МАФИЯ", "Мафия проводит голосование за следующую жертву:"),
+    "doctor": ("👨‍⚕️ ДОКТОР", "Кого будем лечить?"),
+    "detective": ("🕵️ КОМИССАР КАТТАНИ", "Пришло время действовать!\nТы можешь проверить игрока или убить кого-нибудь наугад..."),
+    "don_check": ("🤵 ДОН", "Кого проверить: не Комиссар Каттани ли он?"),
+    "maniac": ("🔪 МАНЬЯК", "Кого будем убивать?"),
+    "hooker": ("💃 ЛЮБОВНИЦА", "С кем будем спать?"),
     "lawyer": ("👨‍⚖️ АДВОКАТ", "Кого сделать своим подзащитным этой ночью?"),
     "hobo": ("🧙 БОМЖ", "За кем ты хочешь наблюдать этой ночью?"),
     "journalist": ("📰 ЖУРНАЛИСТ", "Выбери первого игрока для сравнения:"),
@@ -3309,7 +3296,7 @@ def detective_mode_keyboard(game):
 def night_status(game):
     labels = {
         "mafia": "🔫 Мафия", "doctor": "👨‍⚕️ Доктор", "detective": "🕵️ Комиссар",
-        "don_check": "🎩 Дон", "maniac": "🔪 Маньяк", "hooker": "💃 Любовница",
+        "don_check": "🤵 Дон", "maniac": "🔪 Маньяк", "hooker": "💃 Любовница",
         "lawyer": "👨‍⚖️ Адвокат", "hobo": "🧙 Бомж", "journalist": "📰 Журналист",
         "bodyguard": "🛡 Телохранитель",
     }
@@ -3535,8 +3522,25 @@ async def night_action(callback: CallbackQuery):
         return
 
     game["night_actions"][action][user_id] = target_id
-    text = f"{ACTION_CONFIRM_TITLES[action]}\n\nИгрок: {target['name']}"
-    await safe_edit_message(callback.message, text)
+
+    if action == "mafia":
+        await safe_edit_message(
+            callback.message,
+            f"<b>Мафия проводит голосование за следующую жертву:</b>\n\n"
+            f"Ты выбрал {target['name']}",
+        )
+        voter_role = "Дон" if player.get("role") == ROLE_DON else "Мафия"
+        vote_line = f"{voter_role} {player['name']} проголосовал за {target['name']}"
+        for mafia_id in expected_actors(game, "mafia"):
+            if mafia_id == user_id:
+                continue
+            try:
+                await send_localized_message(mafia_id, vote_line)
+            except Exception:
+                pass
+    else:
+        text = f"{ACTION_CONFIRM_TITLES[action]}\n\nИгрок: {target['name']}"
+        await safe_edit_message(callback.message, text)
     if game_cfg(game).get("action_notifications", True):
         await callback.answer("✅ Действие принято.")
     else:
@@ -3671,6 +3675,19 @@ async def resolve_night(chat_id):
         blocked_ids.add(tid)
 
     mafia_target_id, mafia_executor_id = _choose_mafia_target(game, na, blocked_ids)
+    if mafia_target_id:
+        mafia_target_player = game["players"].get(mafia_target_id)
+        if mafia_target_player:
+            mafia_result_text = (
+                "<b>Голосование мафии завершено</b>\n"
+                f"Мафия принесла в жертву {mafia_target_player['name']}."
+            )
+            for mafia_id in expected_actors(game, "mafia"):
+                try:
+                    await send_localized_message(mafia_id, mafia_result_text, parse_mode="HTML")
+                except Exception:
+                    pass
+
 
     doctor_target_id = None
     doctor_id = None
@@ -3921,6 +3938,19 @@ async def resolve_night(chat_id):
 
     game["night_deaths"] = killed_this_night
     game["night_death_sources"] = death_sources
+
+    for dead in killed_this_night:
+        dead_id = get_player_id(game, dead)
+        if dead_id:
+            try:
+                await send_localized_message(
+                    dead_id,
+                    "<b>Тебя убили :(</b>\n"
+                    "Сообщение о своей смерти можешь отправить",
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
     if game_cfg(game).get("mute_dead", True):
         for dead in killed_this_night:
             dead_id = get_player_id(game, dead)
@@ -4085,13 +4115,30 @@ async def voting_phase(chat_id):
     current_round = game["round_id"]
     game["votes"] = {}
 
+    voting_seconds = int(game_cfg(game)["timings"].get("voting", VOTING_TIME))
+
     await send_localized_message(
         chat_id,
-        "⚖️ <b>Айыптыларды табу және жазалау уақыты келді.</b>\n"
-        f"Дауыс беру {int(game_cfg(game)['timings'].get('voting', VOTING_TIME))} секундқа созылады",
-        reply_markup=voting_keyboard(game),
+        "⚖️ <b>Пришло время найти и наказать виновных.</b>\n"
+        f"Голосование длится {voting_seconds} секунд.\n\n"
+        "📩 Голосование отправлено живым игрокам в личные сообщения.",
         parse_mode="HTML",
     )
+
+    for voter_id, voter in game["players"].items():
+        if not voter.get("alive") or voter_id in game.get("hooked_day", set()):
+            continue
+        try:
+            await send_localized_message(
+                voter_id,
+                "<b>Пришло время искать виноватых!</b>\n"
+                "Кого ты хочешь линчевать?\n\n"
+                f"У тебя {voting_seconds} секунд.",
+                reply_markup=voting_keyboard(game, voter_id=voter_id),
+                parse_mode="HTML",
+            )
+        except Exception as exc:
+            print(f"[VOTING] Failed to send private vote menu to {voter_id}: {exc}")
 
     start_timer(game, voting_timeout(chat_id, current_round))
 
@@ -4163,9 +4210,8 @@ async def vote_player(callback: CallbackQuery):
             await callback.answer("❌ Пропуск голосования отключён.", show_alert=True)
             return
         game["votes"][user_id] = 0
+        await safe_edit_message(callback.message, "🚫 Ты пропустил голос.")
         await callback.answer("✅ Ты пропустил голос.")
-        if not game_cfg(game).get("secret_voting", False):
-            await send_localized_message(game_chat_id, f"{mention(user_id, player['name'])} дауыс беруден бас тартты", parse_mode="HTML")
         await try_resolve_voting(game_chat_id)
         return
 
@@ -4181,16 +4227,8 @@ async def vote_player(callback: CallbackQuery):
 
     game["votes"][user_id] = target_id
 
+    await safe_edit_message(callback.message, f"✅ Голос принят.\n\nТвой выбор: {target['name']}")
     await callback.answer("✅ Голос принят.")
-
-    voter_name = game["players"][user_id]["name"]
-    if not game_cfg(game).get("secret_voting", False):
-        await send_localized_message(
-            game_chat_id,
-            f"{mention(user_id, voter_name)} өз дауысын "
-            f"{mention(target_id, target['name'])} үшін берді",
-            parse_mode="HTML",
-        )
 
     await try_resolve_voting(game_chat_id)
 
@@ -4337,7 +4375,7 @@ async def resolve_voting(chat_id):
     if eliminated["role"] == ROLE_SUICIDE:
         await send_localized_message(
             chat_id,
-            "Құттықтаймыз, 🤦🏼‍♂️ Суицид рөлін дарға астыңыз! "
+            "Құттықтаймыз, 🤦 Суицид рөлін дарға астыңыз! "
             "Ол риза, мафия да риза. Тыныш тұрғындар — онша емес."
         )
         await asyncio.sleep(1)
@@ -4844,6 +4882,54 @@ async def help_command(message: Message):
         await message.answer(
             "❌ Не могу написать тебе в личку. Сначала открой бота в личных сообщениях и нажми /start."
         )
+
+
+# =========================================================
+# ABSOLUTE NIGHT SILENCE MIDDLEWARE
+# =========================================================
+
+class NightSilenceMiddleware(BaseMiddleware):
+    """
+    During the night, absolutely every incoming group message from users is
+    deleted BEFORE command/media/text handlers can process it.
+    The bot's own outgoing messages are not incoming updates, so they remain.
+    """
+
+    async def __call__(self, handler, event, data):
+        if isinstance(event, Message) and event.chat.type in ("group", "supergroup"):
+            game = games.get(event.chat.id)
+
+            if game and game.get("started") and game.get("phase") == "night":
+                # Delete ANY user message: text, /commands, stickers, GIFs,
+                # photos, voice, video, files, polls, etc.
+                try:
+                    await event.delete()
+                except Exception as exc:
+                    print(
+                        f"[NIGHT SILENCE] Failed to delete message "
+                        f"chat={event.chat.id} message={event.message_id}: {exc}"
+                    )
+
+                # Restrict ordinary members as an extra layer.
+                # Admins cannot always be restricted by another bot, but their
+                # messages are still deleted by the block above.
+                if event.from_user and not event.from_user.is_bot:
+                    try:
+                        await set_member_muted(event.chat.id, event.from_user.id, True)
+                    except Exception as exc:
+                        print(
+                            f"[NIGHT SILENCE] Failed to mute user "
+                            f"{event.from_user.id}: {exc}"
+                        )
+
+                # Critical: do NOT pass the update to /commands or other handlers.
+                return None
+
+        return await handler(event, data)
+
+
+# Outer middleware runs before ALL message handlers, including /commands.
+dp.message.outer_middleware(NightSilenceMiddleware())
 
 
 # =========================================================
