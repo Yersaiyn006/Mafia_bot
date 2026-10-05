@@ -4284,6 +4284,13 @@ async def vote_player(callback: CallbackQuery):
             await localized_callback_answer(callback, "❌ Пропуск голосования отключён.", show_alert=True)
             return
         game["votes"][user_id] = 0
+
+        voter_name = game["players"][user_id]["name"]
+        await send_localized_message(
+            game_chat_id,
+            f"{mention(user_id, voter_name)} отказался от голосования",
+            parse_mode="HTML",
+        )
         await safe_edit_message(callback.message, "🚫 Ты пропустил голос.")
         await localized_callback_answer(callback, "✅ Ты пропустил голос.")
         await try_resolve_voting(game_chat_id)
@@ -4300,6 +4307,14 @@ async def vote_player(callback: CallbackQuery):
         return
 
     game["votes"][user_id] = target_id
+
+    # Public live voting feed: everyone in the group sees who voted for whom.
+    voter_name = game["players"][user_id]["name"]
+    await send_localized_message(
+        game_chat_id,
+        f"{mention(user_id, voter_name)} отдал свой голос за {mention(target_id, target['name'])}",
+        parse_mode="HTML",
+    )
 
     await safe_edit_message(callback.message, f"✅ Голос принят.\n\nТвой выбор: {target['name']}")
     await localized_callback_answer(callback, "✅ Голос принят.")
@@ -4964,45 +4979,86 @@ async def help_command(message: Message):
 
 class NightSilenceMiddleware(BaseMiddleware):
     """
-    During the night, absolutely every incoming group message from users is
-    deleted BEFORE command/media/text handlers can process it.
-    The bot's own outgoing messages are not incoming updates, so they remain.
+    NIGHT CHAT RULES:
+    - ordinary users: every group message is deleted;
+    - group admins/owner: may write only when the message text starts with "!";
+    - admin messages without "!" are deleted too;
+    - the leading "!" is removed and the clean admin message is reposted by the bot.
     """
 
     async def __call__(self, handler, event, data):
-        if isinstance(event, Message) and event.chat.type in ("group", "supergroup"):
-            game = games.get(event.chat.id)
+        if not isinstance(event, Message):
+            return await handler(event, data)
 
-            if game and game.get("started") and game.get("phase") == "night":
-                # Delete ANY user message: text, /commands, stickers, GIFs,
-                # photos, voice, video, files, polls, etc.
+        if event.chat.type not in ("group", "supergroup"):
+            return await handler(event, data)
+
+        game = games.get(event.chat.id)
+        if not game or not game.get("started") or game.get("phase") != "night":
+            return await handler(event, data)
+
+        # Telegram service messages are not player chat.
+        if not event.from_user:
+            return await handler(event, data)
+
+        # Ignore messages originating from bots.
+        if event.from_user.is_bot:
+            return await handler(event, data)
+
+        user_id = event.from_user.id
+
+        # Check REAL Telegram group admin/creator status, not an in-game role.
+        is_group_admin = False
+        try:
+            member = await bot.get_chat_member(event.chat.id, user_id)
+            is_group_admin = member.status in ("administrator", "creator")
+        except Exception as exc:
+            print(f"[NIGHT ADMIN CHECK] chat={event.chat.id} user={user_id}: {exc}")
+
+        text = event.text or event.caption or ""
+
+        # Admin override: message MUST begin with ! as the very first character.
+        if is_group_admin and text.startswith("!"):
+            clean_text = text[1:].lstrip()
+
+            # Remove the original !message so the group sees only the clean bot-posted version.
+            try:
+                await event.delete()
+            except Exception as exc:
+                print(f"[NIGHT ADMIN] Failed to delete original: {exc}")
+
+            if clean_text:
+                admin_name = event.from_user.full_name or event.from_user.username or "Администратор"
                 try:
-                    await event.delete()
-                except Exception as exc:
-                    print(
-                        f"[NIGHT SILENCE] Failed to delete message "
-                        f"chat={event.chat.id} message={event.message_id}: {exc}"
+                    await bot.send_message(
+                        event.chat.id,
+                        f"📢 <b>{esc(admin_name)}</b>\n{esc(clean_text)}",
+                        parse_mode="HTML",
                     )
+                except Exception as exc:
+                    print(f"[NIGHT ADMIN] Failed to repost admin message: {exc}")
+            return None
 
-                # Restrict ordinary members as an extra layer.
-                # Admins cannot always be restricted by another bot, but their
-                # messages are still deleted by the block above.
-                if event.from_user and not event.from_user.is_bot:
-                    try:
-                        await set_member_muted(event.chat.id, event.from_user.id, True)
-                    except Exception as exc:
-                        print(
-                            f"[NIGHT SILENCE] Failed to mute user "
-                            f"{event.from_user.id}: {exc}"
-                        )
+        # Everybody else, INCLUDING admins without !, gets deleted.
+        try:
+            await event.delete()
+        except Exception as exc:
+            print(
+                f"[NIGHT SILENCE] Failed to delete message "
+                f"chat={event.chat.id} message={event.message_id}: {exc}"
+            )
 
-                # Critical: do NOT pass the update to /commands or other handlers.
-                return None
+        # Ordinary members are additionally muted. Admins cannot be muted by Telegram.
+        if not is_group_admin:
+            try:
+                await set_member_muted(event.chat.id, user_id, True)
+            except Exception as exc:
+                print(f"[NIGHT SILENCE] Failed to mute user {user_id}: {exc}")
 
-        return await handler(event, data)
+        # Never pass a forbidden night message to command/media/text handlers.
+        return None
 
 
-# Outer middleware runs before ALL message handlers, including /commands.
 dp.message.outer_middleware(NightSilenceMiddleware())
 
 
