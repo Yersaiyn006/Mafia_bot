@@ -308,29 +308,27 @@ def ui_label(lang, text):
 
 
 async def localize_game_text(game, text):
-    """Translate authored bot text, but NEVER player nicknames."""
+    """Translate game copy without ever translating player display names."""
     lang = game_lang(game) if game else "ru"
     if not game or not text:
         return await auto_translate(text, lang)
 
-    protected = {}
     work = str(text)
-
-    # Longest first so a short nickname cannot corrupt a longer one.
+    protected_names = {}
+    # Longest first prevents a shorter nickname from corrupting a longer one.
     names = sorted(
         {str(p.get("name", "")) for p in game.get("players", {}).values() if p.get("name")},
         key=len,
         reverse=True,
     )
     for i, name in enumerate(names):
-        if name not in work:
-            continue
-        token = f"ZXPLAYERNAME{i}ZX"
-        protected[token] = name
-        work = work.replace(name, token)
+        token = f"ZXPLAYERNAMETOKEN{i}ZX"
+        if name in work:
+            protected_names[token] = name
+            work = work.replace(name, token)
 
     translated = await auto_translate(work, lang)
-    for token, name in protected.items():
+    for token, name in protected_names.items():
         translated = translated.replace(token, name)
     return translated
 
@@ -410,14 +408,14 @@ async def send_localized_message(chat_id, text, **kwargs):
     return await bot.send_message(chat_id, text, **kwargs)
 
 ROLE_SETTING_ORDER = [
-    # True Mafia-style progression: one extra role for every two players.
-    # With all roles enabled the first nine appear at 4, 6, 8 ... 20 players.
+    # Verified current TrueMafia progression (2026): 4,6,8,...,20 players.
     ROLE_DOCTOR, ROLE_DETECTIVE, ROLE_SUICIDE, ROLE_HOBO, ROLE_HOOKER,
     ROLE_SERGEANT, ROLE_MANIAC, ROLE_LAWYER, ROLE_JOURNALIST,
-    # Extra roles remain available in /settings and can be moved earlier.
-    ROLE_LUCKY, ROLE_KAMIKAZE, ROLE_BODYGUARD, ROLE_MAYOR,
 ]
 
+# Extra verified TrueMafia town roles are handled by their own mechanics/settings.
+TRUE_MAFIA_EXTRA_ROLES = [ROLE_LUCKY, ROLE_KAMIKAZE]
+ROLE_SETTINGS_UI_ORDER = ROLE_SETTING_ORDER + TRUE_MAFIA_EXTRA_ROLES
 LEGACY_ROLE_SETTING_ORDER = [
     ROLE_DETECTIVE, ROLE_DOCTOR, ROLE_SUICIDE, ROLE_HOOKER, ROLE_MANIAC,
     ROLE_HOBO, ROLE_SERGEANT, ROLE_LAWYER, ROLE_LUCKY, ROLE_KAMIKAZE,
@@ -503,17 +501,17 @@ def default_chat_settings():
     return {
         "owner_id": None,
         "language": "ru",
-        "enabled_roles": {r: True for r in ROLE_SETTING_ORDER},
+        "enabled_roles": {**{r: True for r in ROLE_SETTING_ORDER}, ROLE_LUCKY: True, ROLE_KAMIKAZE: True, ROLE_JOURNALIST: False},
         "don_checks_commissar": True,
         "role_order": list(ROLE_SETTING_ORDER),
-        "timings": {"registration":60, "night":45, "day":45, "voting":45, "confirmation":10, "leave_limit":0},
+        "timings": {"registration":60, "night":45, "day":45, "voting":45, "confirmation":10, "leave_limit":3600},
         "mute_dead": True, "mute_hooker": True, "mute_sleeping": True, "mute_nonplayers": True,
         "admin_only_start": True, "pin_registration": False, "buffs": True,
         "show_killers": False, "delete_media": False, "moderator_features": True,
         "mafia_count": 0, "secret_voting": False, "show_targets": False,
         "show_roles": True, "show_emoji": True, "friendly_fire": False,
         "action_notifications": True,
-        "profanity_filter": False, "skip_night": True, "skip_voting": True,
+        "profanity_filter": False, "skip_night": False, "skip_voting": False,
         "protect_content": False, "journalist_article": True,
     }
 
@@ -526,7 +524,7 @@ def _merge_settings(raw):
         if k == "timings" and isinstance(v, dict):
             base["timings"].update(v)
         elif k == "enabled_roles" and isinstance(v, dict):
-            base["enabled_roles"].update(v)
+            base["enabled_roles"].update({rk: rv for rk, rv in v.items() if rk in set(ROLE_SETTING_ORDER + TRUE_MAFIA_EXTRA_ROLES)})
         elif k == "role_order" and isinstance(v, list):
             valid=[x for x in v if x in ROLE_SETTING_ORDER]
             # Migrate untouched pre-v5 groups to the corrected True Mafia-style order.
@@ -671,12 +669,11 @@ def settings_home_keyboard(chat_id):
 def settings_roles_keyboard(chat_id):
     cfg=get_chat_settings(chat_id); lang=cfg.get("language","ru")
     b=InlineKeyboardBuilder()
-    for role in ROLE_SETTING_ORDER:
+    for role in ROLE_SETTINGS_UI_ORDER:
         label=ui_label(lang, ROLE_SETTING_LABELS[role])
         b.button(text=f"{ui_label(lang, '🎭 Роль')} {label}", callback_data=f"st:role:{role}:{chat_id}")
         if role == ROLE_SERGEANT:
             b.button(text=ui_label(lang, "🤵 Дон ищет 🕵️ Комиссара Каттани"), callback_data=f"st:doncheck:{chat_id}")
-    b.button(text=ui_label(lang, "🔀 Порядок ролей"), callback_data=f"st:roleorder:{chat_id}")
     b.button(text=stx(lang,"back"), callback_data=f"st:home:{chat_id}")
     b.adjust(1)
     return b.as_markup()
@@ -997,7 +994,7 @@ async def record_game_results(chat_id, game, winner_side):
             chat_id,
             user_id,
             player.get("name") or str(user_id),
-            bool(winner_side and is_winning_role(role, winner_side)),
+            bool((winner_side and is_winning_role(role, winner_side)) or user_id in game.get("personal_winners", set())),
         ))
     if not rows:
         return
@@ -1052,7 +1049,6 @@ def create_game_state(creator_id, chat_id=None):
             "hooker": {},
             "lawyer": {},
             "journalist": {},
-            "bodyguard": {},
             "hobo": {},
             "don_check": {},
         },
@@ -1060,6 +1056,9 @@ def create_game_state(creator_id, chat_id=None):
         "journalist_first": {},
         "hooked_day": set(),
         "pending_kamikaze": None,
+        "personal_winners": set(),
+        "execution_candidate": None,
+        "execution_votes": {},
         "votes": {},
         "night_deaths": [],
         "night_death_sources": {},
@@ -1294,9 +1293,13 @@ async def registration_timeout(chat_id, round_id):
 
 
 async def set_member_muted(chat_id, user_id, muted):
-    # Physical Telegram mutes are disabled. Game restrictions are enforced
-    # by deleting forbidden messages/actions instead.
-    return
+    try:
+        await bot.restrict_chat_member(
+            chat_id, user_id,
+            permissions=ChatPermissions(can_send_messages=(not muted))
+        )
+    except Exception:
+        pass
 
 
 async def apply_night_mutes(chat_id, game):
@@ -1456,6 +1459,7 @@ async def start(message: Message):
             "role": None,
             "ability_used": False,
             "shield_used": False,
+            "documents_used": False,
             "self_heal_used": False,
         }
         try:
@@ -1550,7 +1554,7 @@ async def create_game(message: Message):
     game["lobby_message_id"] = sent.message_id
     if cfg.get("pin_registration"):
         try:
-            pass  # pin disabled
+            await bot.pin_chat_message(chat_id, sent.message_id, disable_notification=True)
         except Exception:
             pass
     start_timer(game, registration_timeout(chat_id, game["round_id"]))
@@ -1598,6 +1602,7 @@ async def join_game(callback: CallbackQuery):
         "role": None,
         "ability_used": False,
         "shield_used": False,
+        "documents_used": False,
         "self_heal_used": False,
     }
 
@@ -1648,9 +1653,7 @@ async def leave_game(callback: CallbackQuery):
         return
 
     was_creator = (user_id == game["creator_id"])
-    limit = int(game_cfg(game)["timings"].get("leave_limit", 0) or 0)
-    if limit > 0:
-        leave_cooldowns[(chat_id, user_id)] = time.time() + limit
+    # TrueMafia: leaving during registration is never punished.
     del game["players"][user_id]
 
     if was_creator:
@@ -1807,8 +1810,8 @@ def get_roles(count, cfg=None):
 
     enabled = cfg.get("enabled_roles", {})
     ordered = [
-        r for r in cfg.get("role_order", ROLE_SETTING_ORDER)
-        if enabled.get(r, True) and r != ROLE_KAMIKAZE
+        r for r in ROLE_SETTING_ORDER
+        if enabled.get(r, True)
     ]
 
     # True Mafia-style progression: 4 players -> 1 special role, then +1 every 2 players.
@@ -1827,22 +1830,22 @@ def get_roles(count, cfg=None):
 
 
 ROLE_DESCRIPTIONS_RU = {
-    ROLE_TOWNIE: "Ночью ты спишь. Днём обсуждай происходящее, вычисляй злые роли и голосуй за того, кого считаешь виновным.",
-    ROLE_DON: "Ты глава мафии. Ночью вместе с мафиозной семьёй выбираешь жертву. Твой голос имеет дополнительный вес: при спорном результате выбор Дона получает преимущество. Также ночью ты можешь искать Комиссара Каттани.",
-    ROLE_MAFIA: "Ты член мафиозной семьи. Ночью вместе с Доном и другими мафиози голосуешь за жертву. Если Дон погибнет, один из живых мафиози станет новым Доном.",
-    ROLE_DETECTIVE: "Ты Комиссар Каттани. Каждую ночь выбираешь одно из двух действий: проверить игрока и узнать его роль либо выстрелить в выбранного игрока.",
-    ROLE_SERGEANT: "Ты помощник Комиссара Каттани. Получаешь информацию о его проверках. Если Комиссар погибнет, ты повышаешься и становишься новым Комиссаром.",
-    ROLE_DOCTOR: "Каждую ночь выбираешь одного игрока для лечения. Если этой ночью на него нападут, лечение спасёт ему жизнь. Себя можно вылечить только один раз за всю игру.",
-    ROLE_MANIAC: "Каждую ночь самостоятельно выбираешь одного игрока и пытаешься его убить. Ты играешь один. Твоя цель — остаться последним живым.",
-    ROLE_HOOKER: "Каждую ночь выбираешь одного игрока. Если ты переживёшь эту ночь, выбранный игрок не сможет выполнить ночное действие, писать в игровой чат и голосовать весь следующий день. Если тебя убьют этой же ночью, твой эффект не сработает.",
-    ROLE_LAWYER: "Каждую ночь выбираешь одного подзащитного. Ты играешь на стороне мафии, но не знаешь, кто состоит в мафии. Если Комиссар проверит твоего подзащитного, он увидит его как мирного жителя.",
-    ROLE_SUICIDE: "У тебя нет ночного действия. Ты выигрываешь только в том случае, если днём игроки линчуют тебя голосованием.",
-    ROLE_HOBO: "Каждую ночь выбираешь одного игрока и наблюдаешь за его домом. Утром узнаешь, кто этой ночью действительно приходил к выбранному игроку. Роли посетителей не раскрываются.",
-    ROLE_LUCKY: "Ты мирный житель, которому везёт больше остальных. При покушении у тебя есть шанс пережить атаку. Днём ищи мафию и участвуй в голосовании.",
-    ROLE_KAMIKAZE: "Ночью ты не действуешь. Если днём тебя линчуют голосованием, ты выбираешь одного живого игрока и забираешь его с собой.",
-    ROLE_JOURNALIST: "Каждую ночь выбираешь двух разных живых игроков. Узнаёшь только, находятся ли они на одной стороне или на разных. Их точные роли остаются тайной.",
-    ROLE_BODYGUARD: "Каждую ночь выбираешь одного игрока для защиты. Если на него нападут, ты принимаешь смертельный удар на себя.",
-    ROLE_MAYOR: "Ночью ты не действуешь. Днём участвуешь в голосовании, но твой голос считается за два. Кто именно является Мэром, по весу голоса публично не раскрывается.",
+    ROLE_TOWNIE: "Твоя задача вычислить мафию и на городском собрании линчевать виновных.",
+    ROLE_DON: "Твоя задача руководить мафией, подчинять семью своей воле и уничтожать всех, кто стоит на пути.",
+    ROLE_MAFIA: "Твоя задача подчиняться Дону и убивать всех, кто стоит на твоём пути. Однажды ты тоже сможешь стать Доном.",
+    ROLE_DETECTIVE: "Главный городской защитник и гроза мафии...",
+    ROLE_SERGEANT: "Помощник комиссара Каттани. Он будет информировать тебя о своих действиях и держать в курсе событий. Если комиссар погибнет - ты займёшь его место.",
+    ROLE_DOCTOR: "Тебе решать кого спасти этой ночью...",
+    ROLE_MANIAC: "Все вокруг должны умереть, кроме тебя, конечно :)",
+    ROLE_HOOKER: "Тебе нужно выжить в этом суровом мире. Используй свои навыки, чтобы обезвредить любого персонажа на одни сутки :)",
+    ROLE_LAWYER: "Ты играешь на стороне мафии. Защищай выбранного игрока от проверки Комиссара.",
+    ROLE_SUICIDE: "Твоя цель - добиться того, чтобы город линчевал тебя на дневном голосовании.",
+    ROLE_HOBO: "Ночью наблюдай за выбранным игроком и узнавай, кто приходил к нему.",
+    ROLE_LUCKY: "Твоя задача вычислить мафию и на городском собрании линчевать засранцев. Если повезёт, при покушении ты останешься жив.",
+    ROLE_KAMIKAZE: "Днём и ночью ты обычный мирный житель, но если тебя попытаются повесить, то ты сможешь выбрать кого из игроков забрать с собой в могилу.",
+    ROLE_JOURNALIST: "Ночью сравнивай двух игроков и узнавай, играют ли они на одной стороне.",
+    ROLE_BODYGUARD: "Ночью защищай выбранного игрока. Если на него нападут, ты примешь удар на себя.",
+    ROLE_MAYOR: "На дневном голосовании твой голос считается за два."
 }
 
 ROLE_DESCRIPTIONS_EN = {
@@ -1909,22 +1912,66 @@ ROLE_DESCRIPTIONS_EN = {
 }
 
 ROLE_DESCRIPTIONS_KK = {
-    ROLE_TOWNIE: "Түнде сен ұйықтайсың. Күндіз болған оқиғаларды талқылап, жаман рөлдерді анықтауға тырыс және кінәлі деп санаған ойыншыға дауыс бер.",
-    ROLE_DON: "Сен мафияның басшысысың. Түнде мафия отбасымен бірге құрбанды таңдайсың. Сенің дауысыңның қосымша салмағы бар: даулы жағдайда Дон таңдаған нысанаға басымдық беріледі. Сонымен қатар түнде Комиссар Каттаниді іздей аласың.",
-    ROLE_MAFIA: "Сен мафия отбасының мүшесісің. Түнде Дон және басқа мафия мүшелерімен бірге құрбанға дауыс бересің. Дон өлсе, тірі мафия мүшелерінің бірі жаңа Дон болады.",
-    ROLE_DETECTIVE: "Сен Комиссар Каттанисің. Әр түнде екі әрекеттің бірін таңдайсың: ойыншыны тексеріп, оның рөлін білу немесе таңдаған ойыншыға оқ ату.",
-    ROLE_SERGEANT: "Сен Комиссар Каттанидің көмекшісісің. Оның тексерулерінің нәтижесін алып отырасың. Комиссар қаза тапса, сен жаңа Комиссар боласың.",
-    ROLE_DOCTOR: "Әр түнде емдеу үшін бір ойыншыны таңдайсың. Сол түні оған шабуыл жасалса, емдеу оны аман алып қалады. Өзіңді бүкіл ойын ішінде тек бір рет емдей аласың.",
-    ROLE_MANIAC: "Әр түнде бір ойыншыны өз бетіңше таңдап, өлтіруге әрекет жасайсың. Сен жалғыз ойнайсың. Мақсатың — соңғы тірі ойыншы болып қалу.",
-    ROLE_HOOKER: "Әр түнде бір ойыншыны таңдайсың. Егер өзің сол түннен аман шықсаң, таңдаған ойыншы түнгі әрекетін орындай алмайды, келесі күн бойы ойын чатына жаза алмайды және дауыс бере алмайды. Егер сені сол түні өлтірсе, әсерің іске қосылмайды.",
-    ROLE_LAWYER: "Әр түнде бір ойыншыны қорғауға таңдайсың. Сен мафия жағындасың, бірақ мафия мүшелерін білмейсің. Комиссар сенің қорғауыңдағы ойыншыны тексерсе, оны бейбіт тұрғын ретінде көреді.",
-    ROLE_SUICIDE: "Сенде түнгі әрекет жоқ. Сен тек күндізгі дауыс беруде ойыншылар сені дарға асқан жағдайда ғана жеңесің.",
-    ROLE_HOBO: "Әр түнде бір ойыншының үйін бақылауға таңдайсың. Таңертең сол ойыншыға түнде шынымен кімдер келгенін білесің. Келгендердің рөлдері ашылмайды.",
-    ROLE_LUCKY: "Сен жолы болғыш бейбіт тұрғынсың. Саған қастандық жасалғанда аман қалу мүмкіндігің бар. Күндіз мафияны іздеп, дауыс беруге қатыс.",
-    ROLE_KAMIKAZE: "Түнде сен әрекет етпейсің. Егер сені күндізгі дауыс беруде дарға асса, өзіңмен бірге алып кететін бір тірі ойыншыны таңдайсың.",
-    ROLE_JOURNALIST: "Әр түнде екі түрлі тірі ойыншыны таңдайсың. Олардың бір жақта немесе әртүрлі жақта екенін ғана білесің. Нақты рөлдері құпия қалады.",
-    ROLE_BODYGUARD: "Әр түнде қорғау үшін бір ойыншыны таңдайсың. Оған шабуыл жасалса, өлім соққысын өзіңе қабылдайсың.",
-    ROLE_MAYOR: "Түнде сен әрекет етпейсің. Күндізгі дауыс беруде сенің дауысың екі дауыс болып есептеледі. Дауыстың салмағына қарап Мэрдің кім екені жарияланбайды.",
+    ROLE_DON: (
+        "Сен — мафияның Донсың.\n\n"
+        "Әр түні басқа мафия мүшелерімен бірге құрбан таңда.\n\n"
+        "Мафия құрбанды таңдауда тең түссе, сенің дауысың шешуші болады."
+    ),
+    ROLE_MAFIA: (
+        "Сен мафия командасындасың.\n\n"
+        "Әр түні басқа мафиозилермен бірге өлтіретін ойыншыны таңда.\n\n"
+        "Мақсат: бейбіт тұрғындарды құрту."
+    ),
+    ROLE_DETECTIVE: (
+        "Әр түні бір ойыншыны тексер.\n\n"
+        "Әр түні таңда: бір ойыншыны тексеріп рөлін біл немесе бір ойыншыға оқ ат."
+    ),
+    ROLE_SERGEANT: (
+        "Сен — Комиссар Каттанидің көмекшісісің.\n\n"
+        "Комиссардың барлық тексеру нәтижелерін біліп отырасың. Комиссар қаза тапса, қызметің жоғарылап, жаңа Комиссар боласың."
+    ),
+    ROLE_DOCTOR: (
+        "Әр түні емдеу үшін ойыншыны таңда.\n\n"
+        "Егер сол ойыншыға шабуыл жасалса — ол аман қалады. Өзіңді ойын бойы тек бір рет емдей аласың."
+    ),
+    ROLE_MANIAC: (
+        "Сен маньяксың.\n\n"
+        "Әр түні мафиядан тәуелсіз түрде құрбан таңда.\n\n"
+        "Мақсат: ойында жалғыз тірі қалу."
+    ),
+    ROLE_HOOKER: (
+        "Әр түні ойыншыны алаңдату үшін таңда.\n\n"
+        "Егер өзің түннен аман шықсаң, таңдаған ойыншы түнде де, келесі күн бойы да әрекет ете алмайды және дауыс бермейді."
+    ),
+    ROLE_LAWYER: (
+        "Әр түні бір ойыншыны қорға. Сен мафия жағындасың, бірақ мафия мүшелерін білмейсің.\n\n"
+        "Комиссар сенің қорғауыңдағы ойыншыны тексерсе, оны бейбіт тұрғын деп көреді."
+    ),
+    ROLE_SUICIDE: (
+        "Сенде түнгі әрекеттер жоқ.\n\n"
+        "Мақсатың — күндіз дауыс беру арқылы ойыннан шығарылу. Егер солай болса — жеңесің."
+    ),
+    ROLE_HOBO: (
+        "Әр түні бақылау үшін бір ойыншыны таңда.\n\n"
+        "Сол ойыншыға түнде кімдер шынымен келгенін көресің, бірақ олардың рөлдерін білмейсің."
+    ),
+    ROLE_LUCKY: (
+        "Сен жолы болғыш бейбіт тұрғынсың.\n\n"
+        "Саған қастандық жасалған сайын аман қалу мүмкіндігің бар."
+    ),
+    ROLE_KAMIKAZE: (
+        "Егер сені күндізгі дауыс беруде дарға асса, өзіңмен бірге алып кететін бір тірі ойыншыны өзің таңдайсың."
+    ),
+    ROLE_JOURNALIST: (
+        "Әр түні екі тірі ойыншыны таңда.\n\n"
+        "Олардың бір командада немесе әртүрлі жақта екенін ғана білесің. Нақты рөлдері құпия қалады."
+    ),
+    ROLE_BODYGUARD: (
+        "Әр түні бір ойыншыны қорға. Оған шабуыл жасалса, соққыны өзіңе аласың."
+    ),
+    ROLE_MAYOR: (
+        "Сен — Мэрсің. Күндізгі дауыс беруде сенің дауысың екі дауыс болып есептеледі."
+    ),
 }
 
 ROLE_DESCRIPTIONS_BY_LANG = {
@@ -2182,7 +2229,7 @@ LOCALES = {
         "shop_protection": "🛡 Защита",
         "shop_protection_desc": "Один раз спасёт вам жизнь",
         "shop_active_role": "🎭 Активная роль",
-        "shop_active_role_desc": "Даёт 99% шанс получить активную роль",
+        "shop_active_role_desc": "Даёт приоритет на получение случайной активной роли",
         "diamond_menu_title": "Сколько алмазов вы хотите купить?",
         "diamond_menu_subtitle": "Оплата возможна в любой валюте",
         "money_menu_title": "Сколько денег вы хотите купить?",
@@ -2224,7 +2271,7 @@ LOCALES = {
         "shop_protection": "🛡 Қорғаныс",
         "shop_protection_desc": "Бір рет өміріңізді сақтап қалады",
         "shop_active_role": "🎭 Белсенді рөл",
-        "shop_active_role_desc": "99% белсенді рөл түсуіне мүмкіндік береді",
+        "shop_active_role_desc": "Кездейсоқ белсенді рөл алуға басымдық береді",
         "diamond_menu_title": "Қанша алмас сатып алғыңыз келеді?",
         "diamond_menu_subtitle": "Төлем кез-келген валютада жүзеге асырылуы мүмкін",
         "money_menu_title": "Қанша ақша сатып алғыңыз келеді?",
@@ -2266,7 +2313,7 @@ LOCALES = {
         "shop_protection": "🛡 Protection",
         "shop_protection_desc": "Saves your life once",
         "shop_active_role": "🎭 Active role",
-        "shop_active_role_desc": "Gives a 99% chance to get an active role",
+        "shop_active_role_desc": "Gives priority for a random active role",
         "diamond_menu_title": "How many diamonds would you like to buy?",
         "diamond_menu_subtitle": "Payment is possible in any currency",
         "money_menu_title": "How much money would you like to buy?",
@@ -2509,7 +2556,7 @@ ROLE_CAROUSEL = [
     ROLE_TOWNIE, ROLE_DON, ROLE_MAFIA, ROLE_DETECTIVE,
     ROLE_SERGEANT, ROLE_DOCTOR, ROLE_MANIAC, ROLE_HOOKER,
     ROLE_LAWYER, ROLE_SUICIDE, ROLE_HOBO, ROLE_LUCKY,
-    ROLE_KAMIKAZE, ROLE_JOURNALIST, ROLE_BODYGUARD, ROLE_MAYOR,
+    ROLE_KAMIKAZE, ROLE_JOURNALIST,
 ]
 
 
@@ -3025,7 +3072,20 @@ async def send_morning_banner(chat_id, game):
 
 
 async def send_night_role_announcements(chat_id, game):
-    return
+    active_roles = {p["role"] for p in alive_players(game)}
+    messages = []
+    if ROLE_DETECTIVE in active_roles:
+        messages.append("🕵️ Детектив бұзақыларды іздеуге кетті...")
+    if ROLE_HOBO in active_roles:
+        messages.append("🧙 Бомж біреудің үйіне бөтелке іздеп кетті...")
+    if ROLE_HOOKER in active_roles:
+        messages.append("💃 Көңілдес өз таңдауына қонаққа кетті...")
+    if ROLE_MANIAC in active_roles:
+        messages.append("🔪 Маньяк бұталар арасында жасырынды...")
+    if any(is_mafia_role(r) for r in active_roles):
+        messages.append("🤵 Мафия түнгі кеңеске жиналып, құрбанын таңдауға кірісті...")
+    for text in messages:
+        await send_localized_message(chat_id, text)
 
 
 
@@ -3069,6 +3129,7 @@ async def start_real_game(chat_id):
         player["alive"] = True
         player["ability_used"] = False
         player["shield_used"] = False
+        player["documents_used"] = False
         player["self_heal_used"] = False
 
     for player_id, player in player_items:
@@ -3078,7 +3139,7 @@ async def start_real_game(chat_id):
         if not cfg.get("buffs", True) or profile.get("active_role", 0) <= 0:
             continue
 
-        if player["role"] == ROLE_TOWNIE and random.random() < 0.99:
+        if player["role"] == ROLE_TOWNIE:
 
             others = [
                 (pid, p) for pid, p in player_items
@@ -3114,7 +3175,6 @@ async def start_real_game(chat_id):
         "hooker": {},
         "lawyer": {},
         "journalist": {},
-        "bodyguard": {},
         "hobo": {},
         "don_check": {},
     }
@@ -3122,6 +3182,9 @@ async def start_real_game(chat_id):
     game["journalist_first"] = {}
     game["hooked_day"] = set()
     game["pending_kamikaze"] = None
+    game["personal_winners"] = set()
+    game["execution_candidate"] = None
+    game["execution_votes"] = {}
 
     game["votes"] = {}
     game["night_deaths"] = []
@@ -3142,7 +3205,7 @@ async def start_real_game(chat_id):
 
     for player_id, player in game["players"].items():
 
-        player_lang = game_lang(game)
+        player_lang = get_lang(player_id)
 
         try:
             await send_localized_message(
@@ -3175,31 +3238,6 @@ async def start_real_game(chat_id):
                 except Exception:
                     pass
 
-    # Commissioner and Sergeant know each other.
-    detectives = [(pid, p) for pid, p in game["players"].items() if p.get("role") == ROLE_DETECTIVE]
-    sergeants = [(pid, p) for pid, p in game["players"].items() if p.get("role") == ROLE_SERGEANT]
-    for did, _ in detectives:
-        if sergeants:
-            try:
-                await send_localized_message(
-                    did,
-                    "<b>Запомни своих союзников:</b>\n" +
-                    "\n".join(f"{p['name']} - Сержант" for _, p in sergeants),
-                    parse_mode="HTML",
-                )
-            except Exception:
-                pass
-    for sid, _ in sergeants:
-        if detectives:
-            try:
-                await send_localized_message(
-                    sid,
-                    "<b>Запомни своих союзников:</b>\n" +
-                    "\n".join(f"{p['name']} - Комиссар Каттани" for _, p in detectives),
-                    parse_mode="HTML",
-                )
-            except Exception:
-                pass
 
     await asyncio.sleep(2)
 
@@ -3220,16 +3258,15 @@ ROLE_TO_ACTION = {
     ROLE_LAWYER: "lawyer",
     ROLE_HOBO: "hobo",
     ROLE_JOURNALIST: "journalist",
-    ROLE_BODYGUARD: "bodyguard",
 }
 
 NO_SELF_ACTIONS = {
-    "detective", "maniac", "hooker", "hobo", "journalist", "bodyguard", "don_check"
+    "detective", "maniac", "hooker", "hobo", "journalist", "don_check"
 }
 
 NIGHT_ACTION_ORDER = [
     "mafia", "detective", "don_check", "doctor", "hooker",
-    "maniac", "hobo", "bodyguard", "lawyer", "journalist",
+    "maniac", "hobo", "lawyer", "journalist",
 ]
 
 ACTION_PROMPTS = {
@@ -3242,7 +3279,6 @@ ACTION_PROMPTS = {
     "lawyer": ("👨‍⚖️ АДВОКАТ", "Кого сделать своим подзащитным этой ночью?"),
     "hobo": ("🧙 БОМЖ", "За кем ты хочешь наблюдать этой ночью?"),
     "journalist": ("📰 ЖУРНАЛИСТ", "Выбери первого игрока для сравнения:"),
-    "bodyguard": ("🛡 ТЕЛОХРАНИТЕЛЬ", "Кого ты будешь защищать этой ночью?"),
 }
 
 ACTION_CONFIRM_TITLES = {
@@ -3255,7 +3291,6 @@ ACTION_CONFIRM_TITLES = {
     "lawyer": "👨‍⚖️ ПОДЗАЩИТНЫЙ ВЫБРАН",
     "hobo": "🧙 ЦЕЛЬ НАБЛЮДЕНИЯ ВЫБРАНА",
     "journalist": "📰 ПАРА ВЫБРАНА",
-    "bodyguard": "🛡 ПОДОПЕЧНЫЙ ВЫБРАН",
 }
 
 
@@ -3273,7 +3308,6 @@ def expected_actors(game, action):
             "lawyer": ROLE_LAWYER,
             "hobo": ROLE_HOBO,
             "journalist": ROLE_JOURNALIST,
-            "bodyguard": ROLE_BODYGUARD,
         }.get(action)
         pool = alive_by_role(game, role) if role else []
     return [get_player_id(game, p) for p in pool]
@@ -3306,12 +3340,12 @@ def night_keyboard(game, targets, action):
         target_id = get_player_id(game, target)
         builder.button(
             text=f"{'👤 ' if game_cfg(game).get('show_emoji', True) else ''}{short_name(target['name'])}",
-            callback_data=f"night:{action}:{target_id}:{game['round_id']}"
+            callback_data=f"night:{action}:{target_id}:{game['round_id']}:{game['chat_id']}"
         )
-    if game_cfg(game).get("skip_night", True):
+    if game_cfg(game).get("skip_night", False):
         builder.button(
             text=ui_label(game_lang(game), "🚫 Пропустить действие"),
-            callback_data=f"night:{action}:0:{game['round_id']}"
+            callback_data=f"night:{action}:0:{game['round_id']}:{game['chat_id']}"
         )
     builder.adjust(1)
     return builder.as_markup()
@@ -3319,10 +3353,10 @@ def night_keyboard(game, targets, action):
 
 def detective_mode_keyboard(game):
     builder = InlineKeyboardBuilder()
-    builder.button(text="🔎 Проверить роль", callback_data=f"detective_mode:check:{game['round_id']}")
-    builder.button(text="🔫 Выстрелить", callback_data=f"detective_mode:shoot:{game['round_id']}")
-    if game_cfg(game).get("skip_night", True):
-        builder.button(text="🚫 Пропустить", callback_data=f"night:detective:0:{game['round_id']}")
+    builder.button(text="🔎 Проверить роль", callback_data=f"detective_mode:check:{game['round_id']}:{game['chat_id']}")
+    builder.button(text="🔫 Выстрелить", callback_data=f"detective_mode:shoot:{game['round_id']}:{game['chat_id']}")
+    if game_cfg(game).get("skip_night", False):
+        builder.button(text="🚫 Пропустить", callback_data=f"night:detective:0:{game['round_id']}:{game['chat_id']}")
     builder.adjust(1)
     return builder.as_markup()
 
@@ -3332,7 +3366,6 @@ def night_status(game):
         "mafia": "🔫 Мафия", "doctor": "👨‍⚕️ Доктор", "detective": "🕵️ Комиссар",
         "don_check": "🤵 Дон", "maniac": "🔪 Маньяк", "hooker": "💃 Любовница",
         "lawyer": "👨‍⚖️ Адвокат", "hobo": "🧙 Бомж", "journalist": "📰 Журналист",
-        "bodyguard": "🛡 Телохранитель",
     }
     lines = ["🌙 НОЧЬ", ""]
     for action in NIGHT_ACTION_ORDER:
@@ -3343,30 +3376,6 @@ def night_status(game):
         lines.append(f"{labels[action]}: {done}/{len(actors)}")
     return "\n".join(lines)
 
-
-
-NIGHT_REAL_ACTION_MESSAGES = {
-    "detective": "🕵️ Комиссар Каттани вышел на ночное расследование...",
-    "hobo": "🧙 Бомж отправился бродить по ночному городу...",
-    "hooker": "💃 Любовница отправилась в гости к своему избраннику...",
-    "maniac": "🔪 Маньяк вышел на ночную охоту...",
-    "bodyguard": "🛡 Телохранитель отправился защищать своего подопечного...",
-    "mafia": "🤵 Мафия определилась с жертвой...",
-    "doctor": "👨‍⚕️ Доктор отправился спасать чью-то жизнь...",
-    "lawyer": "👨‍⚖️ Адвокат выбрал подзащитного...",
-    "journalist": "📰 Журналист отправился собирать ночную информацию...",
-    "don_check": "🤵 Дон отправился на поиски Комиссара Каттани...",
-}
-
-async def announce_real_night_action(game, action):
-    announced = game.setdefault("night_action_announced", set())
-    if action in announced:
-        return
-    text = NIGHT_REAL_ACTION_MESSAGES.get(action)
-    if not text:
-        return
-    announced.add(action)
-    await send_localized_message(game["chat_id"], text)
 
 async def night_phase(chat_id):
     if chat_id not in games:
@@ -3382,11 +3391,10 @@ async def night_phase(chat_id):
     game["night_actions"] = {
         "mafia": {}, "doctor": {}, "detective": {}, "sergeant": {},
         "maniac": {}, "hooker": {}, "lawyer": {}, "hobo": {},
-        "journalist": {}, "bodyguard": {}, "don_check": {},
+        "journalist": {}, "don_check": {},
     }
     game["detective_modes"] = {}
     game["journalist_first"] = {}
-    game["night_action_announced"] = set()
 
     # IMPORTANT: mute first so nobody can talk after night begins.
     await apply_night_mutes(chat_id, game)
@@ -3432,7 +3440,7 @@ async def night_phase(chat_id):
     # Public night presentation comes after players already have their controls.
     await send_night_banner(chat_id, game)
     await send_alive_roster(chat_id, game, int(game_cfg(game)["timings"].get("night", NIGHT_TIME)))
-    # Public role lines appear only after real actions.
+    await send_night_role_announcements(chat_id, game)
 
     await try_resolve_night(chat_id)
     if chat_id in games and games[chat_id]["phase"] == "night":
@@ -3442,22 +3450,24 @@ async def night_phase(chat_id):
 @dp.callback_query(lambda c: (c.data and c.data.startswith("detective_mode:")))
 async def detective_mode_action(callback: CallbackQuery):
     parts = callback.data.split(":")
-    if len(parts) != 3:
+    if len(parts) not in (3, 4):
         await localized_callback_answer(callback, "❌ Ошибка.", show_alert=True)
         return
-    _, mode, round_text = parts
+    _, mode, round_text = parts[:3]
     try:
         round_id = int(round_text)
+        encoded_chat_id = int(parts[3]) if len(parts) == 4 else None
     except ValueError:
         await localized_callback_answer(callback, "❌ Ошибка.", show_alert=True)
         return
     user_id = callback.from_user.id
-    game_chat_id = None
-    game = None
-    for cid, current in games.items():
-        if user_id in current.get("players", {}):
-            game_chat_id, game = cid, current
-            break
+    game_chat_id = encoded_chat_id
+    game = games.get(encoded_chat_id) if encoded_chat_id is not None else None
+    if game is None:
+        for cid, current in games.items():
+            if user_id in current.get("players", {}):
+                game_chat_id, game = cid, current
+                break
     if not game or game.get("phase") != "night" or game.get("round_id") != round_id:
         await localized_callback_answer(callback, "❌ Это действие уже устарело.", show_alert=True)
         return
@@ -3482,28 +3492,30 @@ async def detective_mode_action(callback: CallbackQuery):
 @dp.callback_query(lambda c: (c.data and c.data.startswith("night:")))
 async def night_action(callback: CallbackQuery):
     parts = callback.data.split(":")
-    if len(parts) != 4:
+    if len(parts) not in (4, 5):
         await localized_callback_answer(callback, "❌ Некорректное действие.", show_alert=True)
         return
-    _, action, target_id_text, round_text = parts
+    _, action, target_id_text, round_text = parts[:4]
     try:
         target_id = int(target_id_text)
         round_id = int(round_text)
+        encoded_chat_id = int(parts[4]) if len(parts) == 5 else None
     except ValueError:
         await localized_callback_answer(callback, "❌ Ошибка действия.", show_alert=True)
         return
 
     user_id = callback.from_user.id
-    game_chat_id = None
-    game = None
-    callback_chat_id = callback.message.chat.id if callback.message else None
-    if callback_chat_id in games and user_id in games[callback_chat_id]["players"]:
-        game_chat_id, game = callback_chat_id, games[callback_chat_id]
-    else:
-        for cid, current in games.items():
-            if user_id in current["players"]:
-                game_chat_id, game = cid, current
-                break
+    game_chat_id = encoded_chat_id
+    game = games.get(encoded_chat_id) if encoded_chat_id is not None else None
+    if game is None:
+        callback_chat_id = callback.message.chat.id if callback.message else None
+        if callback_chat_id in games and user_id in games[callback_chat_id]["players"]:
+            game_chat_id, game = callback_chat_id, games[callback_chat_id]
+        else:
+            for cid, current in games.items():
+                if user_id in current["players"]:
+                    game_chat_id, game = cid, current
+                    break
 
     if game is None:
         await localized_callback_answer(callback, "❌ Игра не найдена.", show_alert=True)
@@ -3526,7 +3538,7 @@ async def night_action(callback: CallbackQuery):
         return
 
     if target_id == 0:
-        if not game_cfg(game).get("skip_night", True):
+        if not game_cfg(game).get("skip_night", False):
             await localized_callback_answer(callback, "❌ Пропуск действия отключён.", show_alert=True)
             return
         game["night_actions"][action][user_id] = None
@@ -3574,33 +3586,13 @@ async def night_action(callback: CallbackQuery):
             await localized_callback_answer(callback, "❌ Нужно выбрать другого игрока.", show_alert=True)
             return
         game["night_actions"]["journalist"][user_id] = (first, target_id)
-        await announce_real_night_action(game, "journalist")
         first_name = get_name(game, first)
         await safe_edit_message(callback.message, f"📰 ПАРА ВЫБРАНА\n\n{first_name} ↔ {target['name']}")
         await localized_callback_answer(callback, "✅ Действие принято.")
         await try_resolve_night(game_chat_id)
         return
 
-    previous_target = game["night_actions"].get(action, {}).get(user_id)
-    if previous_target == target_id:
-        await localized_callback_answer(callback, "✅ Действие уже принято.")
-        return
-
     game["night_actions"][action][user_id] = target_id
-
-    # Announce only a REAL completed action.
-    await announce_real_night_action(game, action)
-
-    # Only the player chosen by Любовница receives this private line.
-    # It is sent immediately, even if Любовница is killed later that night.
-    if action == "hooker":
-        try:
-            await send_localized_message(
-                target_id,
-                '"Ты со мною забудь обо всём...", 💃🏼'
-            )
-        except Exception:
-            pass
 
     if action == "mafia":
         await safe_edit_message(
@@ -3654,24 +3646,26 @@ async def night_timeout(chat_id, round_id):
     if game["phase"] != "night" or game["round_id"] != round_id:
         return
 
-    for action in ["mafia", "doctor", "detective", "don_check", "maniac", "hooker", "hobo", "bodyguard", "lawyer", "journalist"]:
+    for action in NIGHT_ACTION_ORDER:
         for player_id in expected_actors(game, action):
             if player_id not in game["night_actions"][action]:
                 try:
-                    await send_localized_message(player_id, "⏱️ Время вышло.\n\nТы не успел(а) сделать выбор этой ночью.")
+                    await send_localized_message(
+                        player_id,
+                        "⏱️ Время вышло.\n\nТы не успел(а) сделать выбор этой ночью. Действие не сработало."
+                    )
                 except Exception:
                     pass
 
-    await send_localized_message(chat_id, "⏱️ Время ночи закончилось.\n\nПропущенные действия не сработали.")
+    await send_localized_message(
+        chat_id,
+        "⏱️ Время ночи закончилось.\n\nПропущенные действия не сработали."
+    )
     await resolve_night(chat_id)
-
 
 def _choose_mafia_target(game, na, blocked_ids):
     votes = {}
     voters_by_target = {}
-    don_id = None
-    don_choice = None
-
     for mafia in alive_mafia(game):
         mid = get_player_id(game, mafia)
         if mid in blocked_ids:
@@ -3679,38 +3673,24 @@ def _choose_mafia_target(game, na, blocked_ids):
         tid = na.get("mafia", {}).get(mid)
         if not tid:
             continue
-        target = game["players"].get(tid)
-        if not target or not target.get("alive"):
-            continue
-
         votes[tid] = votes.get(tid, 0) + 1
         voters_by_target.setdefault(tid, []).append(mid)
-
-        if mafia.get("role") == ROLE_DON:
-            don_id = mid
-            don_choice = tid
-
     if not votes:
         return None, None
-
-    weighted = dict(votes)
-    if don_choice is not None:
-        weighted[don_choice] = weighted.get(don_choice, 0) + 1
-
-    max_weight = max(weighted.values())
-    leaders = [tid for tid, weight in weighted.items() if weight == max_weight]
-
-    if don_choice in leaders:
-        target = don_choice
+    max_votes = max(votes.values())
+    leaders = [tid for tid, count in votes.items() if count == max_votes]
+    if len(leaders) == 1:
+        target = leaders[0]
     else:
-        # A true tie without the Don is deterministic, not random.
-        target = sorted(leaders)[0]
-
+        # Don's choice is decisive when the family splits evenly.
+        don_id = next((pid for pid,p in game["players"].items() if p.get("alive") and p.get("role") == ROLE_DON and pid not in blocked_ids), None)
+        don_choice = na.get("mafia", {}).get(don_id) if don_id else None
+        target = don_choice if don_choice in leaders else None
+    if target is None:
+        return None, None
     possible_executors = voters_by_target.get(target, [])
-    if don_id in possible_executors:
-        executor = don_id
-    else:
-        executor = possible_executors[0] if possible_executors else None
+    don_exec = next((pid for pid in possible_executors if game["players"][pid].get("role") == ROLE_DON), None)
+    executor = don_exec or (random.choice(possible_executors) if possible_executors else None)
     return target, executor
 
 
@@ -3763,6 +3743,14 @@ async def resolve_night(chat_id):
         blocked_ids.add(tid)
 
     mafia_target_id, mafia_executor_id = _choose_mafia_target(game, na, blocked_ids)
+
+    # TrueMafia: the Don executes the family verdict. If a surviving Hooker successfully
+    # blocks the Don, the mafia killing action is cancelled for the whole family.
+    alive_don_id = next((pid for pid, p in game["players"].items() if p.get("alive") and p.get("role") == ROLE_DON), None)
+    if alive_don_id in blocked_ids:
+        mafia_target_id = None
+        mafia_executor_id = None
+
     if mafia_target_id:
         mafia_target_player = game["players"].get(mafia_target_id)
         if mafia_target_player:
@@ -3812,15 +3800,6 @@ async def resolve_night(chat_id):
             detective_mode = game.get("detective_modes", {}).get(did, "check")
             break
 
-    bodyguard_id = None
-    bodyguard_target_id = None
-    for gid in expected_actors(game, "bodyguard"):
-        if gid in blocked_ids:
-            continue
-        tid = na.get("bodyguard", {}).get(gid)
-        if tid:
-            bodyguard_id, bodyguard_target_id = gid, tid
-            break
 
     lawyer_id = None
     lawyer_target_id = None
@@ -3856,7 +3835,6 @@ async def resolve_night(chat_id):
     add_visit(maniac_id, maniac_target_id)
     for hid, tid in valid_hooker_visits.items():
         add_visit(hid, tid)
-    add_visit(bodyguard_id, bodyguard_target_id)
     add_visit(lawyer_id, lawyer_target_id)
     for jid in expected_actors(game, "journalist"):
         if jid in blocked_ids:
@@ -3877,35 +3855,31 @@ async def resolve_night(chat_id):
         if not target or not target.get("alive"):
             continue
 
-        # Bodyguard intercepts the first attack on the protected player.
-        if bodyguard_id and target_id == bodyguard_target_id and bodyguard_id != target_id:
-            guard = game["players"].get(bodyguard_id)
-            if guard and guard.get("alive"):
-                target_id = bodyguard_id
-                target = guard
-                bodyguard_id = None
 
         saved = False
-        if doctor_target_id == target_id:
-            saved = True
-
         target_profile = get_user(target_id, target["name"])
-        if not saved and game_cfg(game).get("buffs", True) and target_profile.get("protection", 0) > 0:
+
+        # TrueMafia: purchased Protection is consumed by the bullet before the Doctor can matter.
+        if (
+            game_cfg(game).get("buffs", True)
+            and not target.get("shield_used", False)
+            and target_profile.get("protection", 0) > 0
+        ):
             target_profile["protection"] -= 1
+            target["shield_used"] = True
             await save_users()
             saved = True
             try:
-                await send_localized_message(target_id, "🛡 ЗАЩИТА СРАБОТАЛА!\n\nЗащита спасла тебя от смерти. (Защита: -1)")
+                await send_localized_message(target_id, "🛡 ЗАЩИТА СРАБОТАЛА!\n\nЗащита приняла удар на себя. (Защита: -1)")
             except Exception:
                 pass
 
-        # Lucky is chance-based, not a guaranteed permanent extra life.
-        if not saved and target.get("role") == ROLE_LUCKY and random.random() < 0.5:
+        if not saved and doctor_target_id == target_id:
             saved = True
-            try:
-                await send_localized_message(target_id, "🍀 ТЕБЕ ПОВЕЗЛО!\n\nНа тебя покушались, но в этот раз удача была на твоей стороне.")
-            except Exception:
-                pass
+
+        # Lucky exists in TrueMafia, but the current official materials do not publish
+        # the exact survival probability. Do not fabricate a percentage here. The role
+        # is left without an invented RNG bonus until that probability is verified.
 
         if saved:
             continue
@@ -3921,9 +3895,14 @@ async def resolve_night(chat_id):
         if target:
             target_profile = get_user(detective_target_id, target["name"])
             masked = detective_target_id == lawyer_target_id
-            if not masked and game_cfg(game).get("buffs", True) and target_profile.get("documents", 0) > 0:
-                # Keep existing buff semantics: mafia looks peaceful, Suicide looks mafia.
+            if (
+                not masked
+                and game_cfg(game).get("buffs", True)
+                and not target.get("documents_used", False)
+                and target_profile.get("documents", 0) > 0
+            ):
                 target_profile["documents"] -= 1
+                target["documents_used"] = True
                 await save_users()
                 if target.get("role") == ROLE_SUICIDE:
                     result = ROLE_NAMES.get(ROLE_MAFIA, "Мафия")
@@ -3943,6 +3922,14 @@ async def resolve_night(chat_id):
                 await send_localized_message(detective_id, check_text)
             except Exception:
                 pass
+            if game_cfg(game).get("action_notifications", True):
+                try:
+                    await send_localized_message(
+                        detective_target_id,
+                        "🔎 Кто-то сильно заинтересовался твоей ролью..."
+                    )
+                except Exception:
+                    pass
             for sergeant in alive_by_role(game, ROLE_SERGEANT):
                 sid = get_player_id(game, sergeant)
                 if sid in blocked_ids:
@@ -3991,7 +3978,7 @@ async def resolve_night(chat_id):
         except Exception:
             pass
 
-    # Journalist compares two teams. Lawyer can make a target look peaceful.
+    # Journalist compares two teams. Lawyer/Documents can make a target look peaceful.
     journalist_reports = []
     for jid, pair in na.get("journalist", {}).items():
         journalist = game["players"].get(jid)
@@ -4000,9 +3987,20 @@ async def resolve_night(chat_id):
         if not isinstance(pair, (tuple, list)) or len(pair) != 2:
             continue
         a, b = pair
-        team_a = _apparent_team(game, a, lawyer_target_id)
-        team_b = _apparent_team(game, b, lawyer_target_id)
-        # Solo roles are never considered allies, even with each other.
+        masked_by_docs = set()
+        if game_cfg(game).get("buffs", True):
+            for tid in (a, b):
+                target = game["players"].get(tid)
+                if not target or tid == lawyer_target_id:
+                    continue
+                profile = get_user(tid, target["name"])
+                if not target.get("documents_used", False) and profile.get("documents", 0) > 0:
+                    profile["documents"] -= 1
+                    target["documents_used"] = True
+                    await save_users()
+                    masked_by_docs.add(tid)
+        team_a = "town" if a in masked_by_docs else _apparent_team(game, a, lawyer_target_id)
+        team_b = "town" if b in masked_by_docs else _apparent_team(game, b, lawyer_target_id)
         same = team_a == team_b and team_a in ("town", "mafia")
         result = "🤝 Они заодно." if same else "⚔️ Они по разные стороны."
         report = f"📰 РЕЗУЛЬТАТ РАССЛЕДОВАНИЯ\n\n{get_name(game, a)} ↔ {get_name(game, b)}\n\n{result}"
@@ -4010,6 +4008,15 @@ async def resolve_night(chat_id):
             await send_localized_message(jid, report)
         except Exception:
             pass
+        if game_cfg(game).get("action_notifications", True):
+            for observed_id in (a, b):
+                try:
+                    await send_localized_message(
+                        observed_id,
+                        "🔎 Кто-то сильно заинтересовался твоей ролью..."
+                    )
+                except Exception:
+                    pass
         journalist_reports.append((get_name(game, a), get_name(game, b), same, jid))
     game["journalist_reports"] = journalist_reports
 
@@ -4074,9 +4081,9 @@ async def morning_phase(chat_id):
             role_label = ROLE_NAMES_KK.get(role, ROLE_NAMES.get(role, role))
             pid = get_player_id(game, player)
             if game_cfg(game).get("show_roles", True):
-                base = f"Түнде {role_label} {mention(pid, player['name'])} аяусыз өлтірілген болды..."
+                base = f"Түнде {role_label} <b>{esc(player['name'])}</b> аяусыз өлтірілген болды..."
             else:
-                base = f"Түнде {mention(pid, player['name'])} аяусыз өлтірілген болды..."
+                base = f"Түнде <b>{esc(player['name'])}</b> аяусыз өлтірілген болды..."
             if game_cfg(game).get("show_killers", False):
                 src = game.get("night_death_sources", {}).get(pid)
                 src_label = {"mafia":"🤵 Мафия", "maniac":"🔪 Маньяк", "kamikaze":"💣 Камикадзе", "commissioner":"🕵️ Комиссар Каттани"}.get(src)
@@ -4176,20 +4183,15 @@ async def discussion_timer(chat_id, round_id):
 def voting_keyboard(game, voter_id=None):
     builder = InlineKeyboardBuilder()
     for player_id, player in game["players"].items():
-        if not player.get("alive"):
-            continue
-        if voter_id is not None and player_id == voter_id:
+        if not player["alive"]:
             continue
         builder.button(
-            text=short_name(player["name"]),
-            callback_data=f"vote:{player_id}:{game['round_id']}"
+            text=f"{'👤 ' if game_cfg(game).get('show_emoji', True) else ''}{short_name(player['name'])}",
+            callback_data=f"vote:{player_id}:{game['round_id']}:{game['chat_id']}"
         )
-    if game_cfg(game).get("skip_voting", True):
-        builder.button(
-            text=ui_label(game_lang(game), "🚫 Пропустить голос"),
-            callback_data=f"vote:0:{game['round_id']}"
-        )
-    builder.adjust(1)
+    if game_cfg(game).get("skip_voting", False):
+        builder.button(text=ui_label(game_lang(game), "🚫 Пропустить голос"), callback_data=f"vote:0:{game['round_id']}:{game['chat_id']}")
+    builder.adjust(2)
     return builder.as_markup()
 
 
@@ -4245,32 +4247,33 @@ async def vote_player(callback: CallbackQuery):
 
     parts = callback.data.split(":")
 
-    if len(parts) != 3:
+    if len(parts) not in (3, 4):
         await localized_callback_answer(callback, "❌ Ошибка голосования.", show_alert=True)
         return
 
     try:
         target_id = int(parts[1])
         round_id = int(parts[2])
+        encoded_chat_id = int(parts[3]) if len(parts) == 4 else None
     except ValueError:
         await localized_callback_answer(callback, "❌ Ошибка.", show_alert=True)
         return
 
     user_id = callback.from_user.id
 
-    game_chat_id = None
-    game = None
-
-    callback_chat_id = callback.message.chat.id if callback.message else None
-    if callback_chat_id in games and user_id in games[callback_chat_id]["players"]:
-        game_chat_id = callback_chat_id
-        game = games[callback_chat_id]
-    else:
-        for chat_id, current_game in games.items():
-            if user_id in current_game["players"]:
-                game_chat_id = chat_id
-                game = current_game
-                break
+    game_chat_id = encoded_chat_id
+    game = games.get(encoded_chat_id) if encoded_chat_id is not None else None
+    if game is None:
+        callback_chat_id = callback.message.chat.id if callback.message else None
+        if callback_chat_id in games and user_id in games[callback_chat_id]["players"]:
+            game_chat_id = callback_chat_id
+            game = games[callback_chat_id]
+        else:
+            for chat_id, current_game in games.items():
+                if user_id in current_game["players"]:
+                    game_chat_id = chat_id
+                    game = current_game
+                    break
 
     if game is None:
         await localized_callback_answer(callback, "❌ Игра не найдена.", show_alert=True)
@@ -4299,17 +4302,10 @@ async def vote_player(callback: CallbackQuery):
         return
 
     if target_id == 0:
-        if not game_cfg(game).get("skip_voting", True):
+        if not game_cfg(game).get("skip_voting", False):
             await localized_callback_answer(callback, "❌ Пропуск голосования отключён.", show_alert=True)
             return
         game["votes"][user_id] = 0
-
-        voter_name = game["players"][user_id]["name"]
-        await send_localized_message(
-            game_chat_id,
-            f"{mention(user_id, voter_name)} отказался от голосования",
-            parse_mode="HTML",
-        )
         await safe_edit_message(callback.message, "🚫 Ты пропустил голос.")
         await localized_callback_answer(callback, "✅ Ты пропустил голос.")
         await try_resolve_voting(game_chat_id)
@@ -4326,14 +4322,6 @@ async def vote_player(callback: CallbackQuery):
         return
 
     game["votes"][user_id] = target_id
-
-    # Public live voting feed: everyone in the group sees who voted for whom.
-    voter_name = game["players"][user_id]["name"]
-    await send_localized_message(
-        game_chat_id,
-        f"{mention(user_id, voter_name)} отдал свой голос за {mention(target_id, target['name'])}",
-        parse_mode="HTML",
-    )
 
     await safe_edit_message(callback.message, f"✅ Голос принят.\n\nТвой выбор: {target['name']}")
     await localized_callback_answer(callback, "✅ Голос принят.")
@@ -4418,13 +4406,25 @@ async def resolve_voting(chat_id):
 
     await cancel_timer(game)
     game["phase"] = "resolving_vote"
+
+    eligible = [pid for pid in alive_player_ids(game) if pid not in game.get("hooked_day", set())]
+    skip_count = sum(1 for pid in eligible if game["votes"].get(pid) == 0)
+
+    # TrueMafia skip-vote option: when a majority of eligible residents refuse to vote,
+    # the daytime execution is cancelled.
+    if eligible and skip_count > len(eligible) / 2:
+        await send_localized_message(
+            chat_id,
+            f"🚫 Большинство жителей пропустило голосование ({skip_count}/{len(eligible)}).\n\nНикто не будет казнён."
+        )
+        await asyncio.sleep(2)
+        await night_phase(chat_id)
+        return
+
     vote_counts = {}
     for voter_id, target_id in game["votes"].items():
-        if not target_id:
-            continue
-        voter = game["players"].get(voter_id)
-        weight = 2 if voter and voter.get("role") == ROLE_MAYOR else 1
-        vote_counts[target_id] = vote_counts.get(target_id, 0) + weight
+        if target_id:
+            vote_counts[target_id] = vote_counts.get(target_id, 0) + 1
 
     if not vote_counts:
         await send_localized_message(chat_id, "🗳️ Никто не получил голосов.\n\nНикто не исключён.")
@@ -4444,69 +4444,208 @@ async def resolve_voting(chat_id):
         await night_phase(chat_id)
         return
 
+    candidate_id = leaders[0]
     confirm_seconds = int(game_cfg(game)["timings"].get("confirmation", 0) or 0)
     if confirm_seconds > 0:
-        await send_localized_message(chat_id, f"⏳ Нәтижені растауға {confirm_seconds} секунд...")
-        await asyncio.sleep(confirm_seconds)
-        if chat_id not in games:
-            return
+        await start_execution_confirmation(chat_id, candidate_id, confirm_seconds)
+        return
 
-    eliminated_id = leaders[0]
-    eliminated = game["players"][eliminated_id]
+    # Confirmation disabled: the nominated player is executed immediately.
+    await execute_day_candidate(chat_id, candidate_id, max_votes, 0)
 
-    # Every stored vote was cast while its owner was alive; calculate totals before changing alive state.
-    yes_votes = int(vote_counts.get(eliminated_id, 0))
-    total_cast = 0
-    for voter_id in game["votes"]:
-        voter = game["players"].get(voter_id)
-        if voter:
-            total_cast += 2 if voter.get("role") == ROLE_MAYOR else 1
-    no_votes = max(0, total_cast - yes_votes)
 
+def execution_confirmation_keyboard(game, voter_id):
+    builder = InlineKeyboardBuilder()
+    builder.button(
+        text="👍 Казнить",
+        callback_data=f"confirm_exec:yes:{game['round_id']}:{game['chat_id']}"
+    )
+    builder.button(
+        text="👎 Не казнить",
+        callback_data=f"confirm_exec:no:{game['round_id']}:{game['chat_id']}"
+    )
+    builder.adjust(2)
+    return builder.as_markup()
+
+
+async def start_execution_confirmation(chat_id, candidate_id, seconds):
+    if chat_id not in games:
+        return
+    game = games[chat_id]
+    candidate = game["players"].get(candidate_id)
+    if not candidate or not candidate.get("alive"):
+        await night_phase(chat_id)
+        return
+
+    game["phase"] = "execution_confirmation"
+    game["execution_candidate"] = candidate_id
+    game["execution_votes"] = {}
+
+    await send_localized_message(
+        chat_id,
+        f"⚖️ <b>{esc(candidate['name'])}</b> выбран кандидатом на казнь.\n\n"
+        f"Живые игроки решают: 👍 казнить или 👎 оставить в живых.\n"
+        f"⏱️ {seconds} секунд.",
+        parse_mode="HTML",
+    )
+
+    for voter_id in alive_player_ids(game):
+        if voter_id in game.get("hooked_day", set()):
+            continue
+        try:
+            await send_localized_message(
+                voter_id,
+                f"⚖️ Казнить <b>{esc(candidate['name'])}</b>?\n\n"
+                "До завершения голосования решение можно изменить.",
+                reply_markup=execution_confirmation_keyboard(game, voter_id),
+                parse_mode="HTML",
+            )
+        except Exception as exc:
+            print(f"[EXECUTION CONFIRM] Failed to send menu to {voter_id}: {exc}")
+
+    start_timer(game, execution_confirmation_timeout(chat_id, game["round_id"]))
+
+
+@dp.callback_query(lambda c: (c.data and c.data.startswith("confirm_exec:")))
+async def execution_confirmation_vote(callback: CallbackQuery):
+    parts = callback.data.split(":")
+    if len(parts) != 4:
+        await localized_callback_answer(callback, "❌ Ошибка голосования.", show_alert=True)
+        return
+    _, choice, round_text, chat_text = parts
+    try:
+        round_id = int(round_text)
+        chat_id = int(chat_text)
+    except ValueError:
+        await localized_callback_answer(callback, "❌ Ошибка голосования.", show_alert=True)
+        return
+
+    game = games.get(chat_id)
+    user_id = callback.from_user.id
+    if not game or game.get("phase") != "execution_confirmation" or game.get("round_id") != round_id:
+        await localized_callback_answer(callback, "❌ Это голосование уже закрыто.", show_alert=True)
+        return
+    player = game["players"].get(user_id)
+    if not player or not player.get("alive") or user_id in game.get("hooked_day", set()):
+        await localized_callback_answer(callback, "❌ Ты не можешь голосовать сейчас.", show_alert=True)
+        return
+    if choice not in ("yes", "no"):
+        await localized_callback_answer(callback, "❌ Ошибка выбора.", show_alert=True)
+        return
+
+    # TrueMafia final vote allows the player to change the decision until it closes.
+    game["execution_votes"][user_id] = choice
+    label = "👍 Казнить" if choice == "yes" else "👎 Не казнить"
+    await safe_edit_message(
+        callback.message,
+        f"✅ Решение принято: {label}.\n\nТы можешь изменить его до завершения голосования.",
+        execution_confirmation_keyboard(game, user_id),
+    )
+    await localized_callback_answer(callback, "✅ Решение принято.")
+
+    eligible = [pid for pid in alive_player_ids(game) if pid not in game.get("hooked_day", set())]
+    if all(pid in game["execution_votes"] for pid in eligible):
+        await resolve_execution_confirmation(chat_id)
+
+
+async def execution_confirmation_timeout(chat_id, round_id):
+    if chat_id not in games:
+        return
+    game = games[chat_id]
+    try:
+        await asyncio.sleep(int(game_cfg(game)["timings"].get("confirmation", 10) or 10))
+    except asyncio.CancelledError:
+        return
+    if chat_id not in games:
+        return
+    game = games[chat_id]
+    if game.get("phase") != "execution_confirmation" or game.get("round_id") != round_id:
+        return
+    await resolve_execution_confirmation(chat_id)
+
+
+async def resolve_execution_confirmation(chat_id):
+    if chat_id not in games:
+        return
+    game = games[chat_id]
+    if game.get("phase") != "execution_confirmation":
+        return
+    await cancel_timer(game)
+
+    candidate_id = game.get("execution_candidate")
+    votes = game.get("execution_votes", {})
+    yes_votes = sum(1 for choice in votes.values() if choice == "yes")
+    no_votes = sum(1 for choice in votes.values() if choice == "no")
+
+    if yes_votes <= no_votes:
+        game["phase"] = "resolving_vote"
+        game["execution_candidate"] = None
+        await send_localized_message(
+            chat_id,
+            f"⚖️ Голосование за казнь завершено: {yes_votes} 👍 | {no_votes} 👎\n\n"
+            "❌ Казнь отменена."
+        )
+        await asyncio.sleep(2)
+        await night_phase(chat_id)
+        return
+
+    await execute_day_candidate(chat_id, candidate_id, yes_votes, no_votes)
+
+
+async def execute_day_candidate(chat_id, eliminated_id, yes_votes, no_votes):
+    if chat_id not in games:
+        return
+    game = games[chat_id]
+    eliminated = game["players"].get(eliminated_id)
+    if not eliminated or not eliminated.get("alive"):
+        await night_phase(chat_id)
+        return
+
+    game["phase"] = "resolving_vote"
+    game["execution_candidate"] = None
     eliminated["alive"] = False
     if game_cfg(game).get("mute_dead", True):
         await set_member_muted(chat_id, eliminated_id, True)
 
     text = (
         f"🤵🏻 <b>{esc(BOT_DISPLAY_NAME)}:</b>\n"
-        "<b>Дауыс беру нәтижесі:</b>\n"
+        "<b>Результат подтверждения казни:</b>\n"
         f"{yes_votes} 👍  |  {no_votes} 👎\n\n"
-        f"<b>{esc(eliminated['name'])}</b> дегенді асамыз! :)"
+        f"<b>{esc(eliminated['name'])}</b> казнён(а)."
     )
     if game_cfg(game).get("show_roles", True):
         text += (
-            f"\n\n{esc(eliminated['name'])} "
-            f"{ROLE_NAMES_KK.get(eliminated['role'], ROLE_NAMES[eliminated['role']])} болды"
+            f"\n\n{esc(eliminated['name'])} — "
+            f"{ROLE_NAMES_KK.get(eliminated['role'], ROLE_NAMES.get(eliminated['role'], eliminated['role']))}"
         )
     await send_localized_message(chat_id, text, parse_mode="HTML")
 
+    # Suicide has a personal win, but TrueMafia continues the match for everyone else.
     if eliminated["role"] == ROLE_SUICIDE:
-        await send_localized_message(
-            chat_id,
-            "Құттықтаймыз, 🤦 Суицид рөлін дарға астыңыз! "
-            "Ол риза, мафия да риза. Тыныш тұрғындар — онша емес."
-        )
-        await asyncio.sleep(1)
-        await game_over(
-            chat_id,
-            "🥀 САМОУБИЙЦА ПОБЕДИЛ!",
-            f"{eliminated['name']} добился(ась) своей цели — быть исключённым(ой) голосованием.",
-            winner_side="suicide"
-        )
-        return
+        game.setdefault("personal_winners", set()).add(eliminated_id)
+        try:
+            await send_localized_message(
+                eliminated_id,
+                "🥀 ТВОЯ ЦЕЛЬ ВЫПОЛНЕНА!\n\nГород казнил тебя днём — ты победил(а). Игра остальных продолжается."
+            )
+        except Exception:
+            pass
+        if game_cfg(game).get("show_roles", True):
+            await send_localized_message(
+                chat_id,
+                "🥀 Самоубийца добился своей цели и получает личную победу. Партия продолжается."
+            )
 
-    # Kamikaze chooses the victim himself instead of the old random explosion.
     if eliminated["role"] == ROLE_KAMIKAZE:
         await start_kamikaze_choice(chat_id, eliminated_id)
         return
 
     await promote_sergeant_if_needed(game)
     await promote_mafia_if_needed(game)
-    await asyncio.sleep(3)
+    await asyncio.sleep(2)
     if await check_winner(chat_id):
         return
     await night_phase(chat_id)
-
 
 def kamikaze_keyboard(game, kamikaze_id):
     builder = InlineKeyboardBuilder()
@@ -4514,7 +4653,7 @@ def kamikaze_keyboard(game, kamikaze_id):
         if player.get("alive") and pid != kamikaze_id:
             builder.button(
                 text=f"👤 {short_name(player['name'])}",
-                callback_data=f"kamikaze:{pid}:{game['round_id']}"
+                callback_data=f"kamikaze:{pid}:{game['round_id']}:{game['chat_id']}"
             )
     builder.adjust(1)
     return builder.as_markup()
@@ -4539,26 +4678,28 @@ async def start_kamikaze_choice(chat_id, kamikaze_id):
         await send_localized_message(chat_id, "💣 Камикадзе выбирает, кого забрать с собой...")
         start_timer(game, kamikaze_timeout(chat_id, game["round_id"]))
     except Exception:
-        await finish_kamikaze_choice(chat_id, random.choice(candidates))
+        await finish_kamikaze_choice(chat_id, None)
 
 
 @dp.callback_query(lambda c: (c.data and c.data.startswith("kamikaze:")))
 async def kamikaze_choice(callback: CallbackQuery):
     parts = callback.data.split(":")
-    if len(parts) != 3:
+    if len(parts) not in (3, 4):
         await localized_callback_answer(callback, "❌ Ошибка.", show_alert=True)
         return
     try:
         target_id = int(parts[1]); round_id = int(parts[2])
+        encoded_chat_id = int(parts[3]) if len(parts) == 4 else None
     except ValueError:
         await localized_callback_answer(callback, "❌ Ошибка.", show_alert=True)
         return
-    game_chat_id = None
-    game = None
-    for cid, current in games.items():
-        if current.get("pending_kamikaze") == callback.from_user.id:
-            game_chat_id, game = cid, current
-            break
+    game_chat_id = encoded_chat_id
+    game = games.get(encoded_chat_id) if encoded_chat_id is not None else None
+    if game is None:
+        for cid, current in games.items():
+            if current.get("pending_kamikaze") == callback.from_user.id:
+                game_chat_id, game = cid, current
+                break
     if not game or game.get("phase") != "kamikaze" or game.get("round_id") != round_id:
         await localized_callback_answer(callback, "❌ Выбор уже закрыт.", show_alert=True)
         return
@@ -4581,8 +4722,7 @@ async def kamikaze_timeout(chat_id, round_id):
     game = games[chat_id]
     if game.get("phase") != "kamikaze" or game.get("round_id") != round_id:
         return
-    candidates = alive_player_ids(game)
-    await finish_kamikaze_choice(chat_id, random.choice(candidates) if candidates else None)
+    await finish_kamikaze_choice(chat_id, None)
 
 
 async def finish_kamikaze_choice(chat_id, victim_id):
@@ -4655,19 +4795,6 @@ async def check_winner(chat_id):
 
         return True
 
-    # TrueMafia-style endgame requested for this bot:
-    # with three survivors, 1 mafia + 2 peaceful players is already a mafia win.
-    # If the last mafia was hanged before this check, the town branch above wins.
-    if len(alive) <= 3 and mafia_count > 0 and not maniac_alive:
-
-        await game_over(
-            chat_id,
-            "🔴 МАФИЯ ПОБЕДИЛА!",
-            "Мафия дожила до решающей тройки игроков.",
-            winner_side="mafia"
-        )
-
-        return True
 
     if mafia_count > 0 and mafia_count >= non_mafia_count and not maniac_alive:
 
@@ -4724,13 +4851,14 @@ async def game_over(chat_id, title, description, winner_side=None):
             f"{mention(player_id, player['name'])} - "
             f"{ROLE_NAMES_KK.get(role, ROLE_NAMES.get(role, role))}"
         )
-        if winner_side and is_winning_role(role, winner_side):
+        player_won = bool((winner_side and is_winning_role(role, winner_side)) or player_id in game.get("personal_winners", set()))
+        if player_won:
             winners.append(line)
         else:
             others.append(line)
 
         profile = get_user(player_id, player["name"])
-        if winner_side and is_winning_role(role, winner_side):
+        if player_won:
             profile["money"] += 50
         else:
             profile["money"] += 10
@@ -4803,7 +4931,7 @@ async def game_alias(message: Message):
     await create_game(message)
 
 
-@dp.message(Command("stop"))
+@dp.message(Command("stop", "cancel"))
 async def stop_game_command(message: Message):
     if message.chat.type not in ["group", "supergroup"]:
         await localized_message_answer(message, "❌ Команда доступна только в группе.")
@@ -4823,11 +4951,11 @@ async def stop_game_command(message: Message):
     await localized_message_answer(message, "❌ Игра остановлена.")
 
 
-@dp.message(Command("cancel"))
+@dp.message(Command("leave", "quit", "exit"))
 async def leave_current_game_command(message: Message):
     """Leave the current game without cancelling it for everybody else."""
     if message.chat.type not in ("group", "supergroup"):
-        await localized_message_answer(message, "❌ /cancel нужно использовать в группе с текущей игрой.")
+        await localized_message_answer(message, "❌ Команду выхода нужно использовать в группе с текущей игрой.")
         return
 
     chat_id = message.chat.id
@@ -4858,6 +4986,9 @@ async def leave_current_game_command(message: Message):
 
     player["alive"] = False
     player["left"] = True
+    limit = int(game_cfg(game)["timings"].get("leave_limit", 3600) or 0)
+    if limit > 0:
+        leave_cooldowns[(chat_id, user_id)] = time.time() + limit
     if game_cfg(game).get("mute_dead", False):
         await set_member_muted(chat_id, user_id, True)
     await promote_sergeant_if_needed(game)
@@ -4997,41 +5128,46 @@ async def help_command(message: Message):
 # =========================================================
 
 class NightSilenceMiddleware(BaseMiddleware):
-    """Night chat: bot speaks; admins may bypass deletion only with leading !.
-    Nobody is Telegram-muted."""
+    """
+    During the night, absolutely every incoming group message from users is
+    deleted BEFORE command/media/text handlers can process it.
+    The bot's own outgoing messages are not incoming updates, so they remain.
+    """
+
     async def __call__(self, handler, event, data):
-        if not isinstance(event, Message):
-            return await handler(event, data)
-        if event.chat.type not in ("group", "supergroup"):
-            return await handler(event, data)
+        if isinstance(event, Message) and event.chat.type in ("group", "supergroup"):
+            game = games.get(event.chat.id)
 
-        game = games.get(event.chat.id)
-        if not game or not game.get("started") or game.get("phase") != "night":
-            return await handler(event, data)
-        if not event.from_user or event.from_user.is_bot:
-            return await handler(event, data)
+            if game and game.get("started") and game.get("phase") == "night":
+                # Delete ANY user message: text, /commands, stickers, GIFs,
+                # photos, voice, video, files, polls, etc.
+                try:
+                    await event.delete()
+                except Exception as exc:
+                    print(
+                        f"[NIGHT SILENCE] Failed to delete message "
+                        f"chat={event.chat.id} message={event.message_id}: {exc}"
+                    )
 
-        is_group_admin = False
-        try:
-            member = await bot.get_chat_member(event.chat.id, event.from_user.id)
-            is_group_admin = member.status in ("administrator", "creator")
-        except Exception:
-            pass
+                # Restrict ordinary members as an extra layer.
+                # Admins cannot always be restricted by another bot, but their
+                # messages are still deleted by the block above.
+                if event.from_user and not event.from_user.is_bot:
+                    try:
+                        await set_member_muted(event.chat.id, event.from_user.id, True)
+                    except Exception as exc:
+                        print(
+                            f"[NIGHT SILENCE] Failed to mute user "
+                            f"{event.from_user.id}: {exc}"
+                        )
 
-        text = event.text or event.caption or ""
+                # Critical: do NOT pass the update to /commands or other handlers.
+                return None
 
-        # Admin's ORIGINAL message remains in chat. The "!" is just a pass marker.
-        if is_group_admin and text.startswith("!"):
-            return None
-
-        # Everyone else, including admins without "!", gets deleted at night.
-        try:
-            await event.delete()
-        except Exception:
-            pass
-        return None
+        return await handler(event, data)
 
 
+# Outer middleware runs before ALL message handlers, including /commands.
 dp.message.outer_middleware(NightSilenceMiddleware())
 
 
