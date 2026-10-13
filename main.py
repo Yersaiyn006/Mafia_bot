@@ -1384,28 +1384,22 @@ def mention(user_id, name):
 
 
 def stable_player_label(game, player_id):
-    """Actual Telegram display name, without a confusing ordinal or ID tail.
+    """Prefer a Telegram @username; otherwise use the real clickable display name.
 
-    Identical names are distinguished only when needed, using @username or
-    the final digits of Telegram user ID as a last resort.
+    No visible numeric Telegram ID is appended, even for duplicate names.
+    The caller's mention(player_id, label) keeps identical names distinguishable
+    by their underlying Telegram profile link.
     """
     player = game["players"][player_id]
+    username = str(player.get("username") or "").strip().lstrip("@")
+    if re.fullmatch(r"[A-Za-z0-9_]{5,32}", username):
+        return "@" + username
+
     name = " ".join(str(player.get("name") or "Игрок").split())
     if re.search(r"ZX(?:PLAYERNAME|HTML)TOKEN\d+ZX", name):
-        name = f"Игрок {str(player_id)[-4:]}"
-    # Avoid truncating names in the roster; Telegram button widths are limited.
-    if len(name) > 48:
-        name = name[:45] + "…"
-    duplicates = sum(
-        1 for p in game["players"].values()
-        if " ".join(str(p.get("name") or "Игрок").split()) ==
-           " ".join(str(player.get("name") or "Игрок").split())
-    )
-    if duplicates > 1:
-        username = player.get("username")
-        identifier = "@" + username if username else "·" + str(player_id)[-4:]
-        name = f"{name} {identifier}"
-    return name
+        name = "Игрок"
+    return name[:45] + "…" if len(name) > 48 else name
+
 
 # =========================================================
 # SHARED RUNTIME HELPERS (restored from working v5 baseline)
