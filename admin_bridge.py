@@ -69,6 +69,10 @@ async def ensure_admin_bridge_tables():
             CREATE INDEX IF NOT EXISTS mafia_admin_night_events_pending
             ON mafia_admin_night_events (next_attempt_at, id)
         """)
+        await conn.execute("""
+            ALTER TABLE mafia_admin_night_events
+            ADD COLUMN IF NOT EXISTS delivered_at TIMESTAMPTZ
+        """)
 
 
 def make_snapshot(game, chat_id, group_title, vip_bot_username, role_labels=None):
@@ -170,4 +174,7 @@ async def queue_night_event(game, chat_id, actor_id, action, targets=(), event_k
             """, int(row["admin_id"]), int(chat_id), int(game["started_at"] * 1000),
                  int(game.get("round_id", 0)), int(actor_id or 0), str(event_key),
                  json.dumps(payload, ensure_ascii=False))
+    if rows:
+        print(f"[ADMIN NIGHT QUEUED] chat={chat_id} round={game.get('round_id')} "
+              f"actor={actor_id} action={action} admins={len(rows)}", flush=True)
     return len(rows)
