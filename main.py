@@ -648,6 +648,21 @@ async def promote_mafia_if_needed(game):
     return new_don_id
 
 
+async def is_group_admin(chat_id, user_id):
+    """Check actual Telegram group privileges, independent of the saved settings owner.
+
+    A group can have several administrators. owner_id controls the settings UI,
+    not the right to start, stop or extend a game.
+    """
+    if not user_id:
+        return False
+    try:
+        member = await bot.get_chat_member(chat_id, user_id)
+        return str(member.status) in ("creator", "administrator")
+    except Exception:
+        return False
+
+
 async def is_settings_admin(chat_id, user_id):
     cfg=get_chat_settings(chat_id)
     owner_id = cfg.get("owner_id")
@@ -1450,7 +1465,7 @@ async def start(message: Message):
                 await localized_message_answer(message, admin_required_text(missing))
                 return
             cfg = game_cfg(game)
-            if cfg.get("admin_only_start", True) and not await is_settings_admin(chat_id, message.from_user.id):
+            if cfg.get("admin_only_start", True) and not await is_group_admin(chat_id, message.from_user.id):
                 await localized_message_answer(message, "❌ Только администратор может начать игру.")
                 return
             if len(game["players"]) < MIN_PLAYERS:
@@ -1573,7 +1588,7 @@ async def create_game(message: Message):
 
     get_user(message.from_user.id, message.from_user.full_name)
     cfg = get_chat_settings(chat_id)
-    if cfg.get("admin_only_start", True) and not await is_settings_admin(chat_id, message.from_user.id):
+    if cfg.get("admin_only_start", True) and not await is_group_admin(chat_id, message.from_user.id):
         await localized_message_answer(message, "❌ В этой группе запуск новой игры разрешён только администраторам.")
         return
 
@@ -1762,7 +1777,7 @@ async def cancel_game(callback: CallbackQuery):
 
     can_cancel = callback.from_user.id == game["creator_id"]
     if game_cfg(game).get("moderator_features", True):
-        can_cancel = can_cancel or await is_settings_admin(chat_id, callback.from_user.id)
+        can_cancel = can_cancel or await is_group_admin(chat_id, callback.from_user.id)
     if not can_cancel:
         await localized_callback_answer(callback, "❌ Отменить игру может создатель или администратор.", show_alert=True)
         return
@@ -1800,7 +1815,7 @@ async def start_game(callback: CallbackQuery):
 
     cfg = game_cfg(game)
     if cfg.get("admin_only_start", True):
-        if not await is_settings_admin(chat_id, callback.from_user.id):
+        if not await is_group_admin(chat_id, callback.from_user.id):
             await localized_callback_answer(callback, "❌ Только администратор может начать игру.", show_alert=True)
             return
     elif callback.from_user.id not in game["players"]:
@@ -5024,7 +5039,7 @@ async def stop_game_command(message: Message):
         return
     can_cancel = message.from_user.id == game["creator_id"]
     if game_cfg(game).get("moderator_features", True):
-        can_cancel = can_cancel or await is_settings_admin(message.chat.id, message.from_user.id)
+        can_cancel = can_cancel or await is_group_admin(message.chat.id, message.from_user.id)
     if not can_cancel:
         await localized_message_answer(message, "❌ Остановить игру может создатель или администратор.")
         return
@@ -5105,7 +5120,7 @@ async def extend_registration_command(message: Message):
             pass
         return
 
-    if not (message.from_user.id == game.get("creator_id") or await is_settings_admin(chat_id, message.from_user.id)):
+    if not (message.from_user.id == game.get("creator_id") or await is_group_admin(chat_id, message.from_user.id)):
         notice = await bot.send_message(chat_id, "❌ Продлить регистрацию может создатель игры или администратор.")
         await asyncio.sleep(10)
         try:
