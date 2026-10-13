@@ -49,6 +49,26 @@ async def ensure_admin_bridge_tables():
             CREATE INDEX IF NOT EXISTS mafia_admin_snapshots_pending
             ON mafia_admin_snapshots (next_attempt_at, id)
         """)
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS mafia_admin_night_events (
+                id BIGSERIAL PRIMARY KEY,
+                admin_id BIGINT NOT NULL,
+                chat_id BIGINT NOT NULL,
+                game_started_at BIGINT NOT NULL,
+                round_id BIGINT NOT NULL,
+                actor_id BIGINT NOT NULL,
+                event_key TEXT NOT NULL,
+                payload JSONB NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                attempts INT NOT NULL DEFAULT 0,
+                UNIQUE (admin_id, chat_id, game_started_at, round_id, actor_id, event_key)
+            )
+        """)
+        await conn.execute("""
+            CREATE INDEX IF NOT EXISTS mafia_admin_night_events_pending
+            ON mafia_admin_night_events (next_attempt_at, id)
+        """)
 
 
 def make_snapshot(game, chat_id, group_title, vip_bot_username, role_labels=None):
@@ -95,4 +115,59 @@ async def queue_role_snapshots(game, chat_id, group_title, vip_bot_username, rol
                 VALUES ($1, $2, $3, $4::JSONB)
                 ON CONFLICT (admin_id, chat_id, game_started_at) DO NOTHING
             """, int(row["admin_id"]), int(chat_id), started_at, json.dumps(payload, ensure_ascii=False))
+    return len(rows)
+
+
+def _event_player(game, player_id):
+    if player_id is None:
+        return None
+    player = game.get("players", {}).get(player_id)
+    if not player:
+        return None
+    return {
+        "id": int(player_id),
+        "name": str(player.get("name") or "Игрок"),
+        "username": str(player.get("username") or "").lstrip("@"),
+        "role": str(player.get("role") or "unknown"),
+    }
+
+
+async def queue_night_event(game, chat_id, actor_id, action, targets=(), event_key="choice", mode=None):
+    """Private event for an armed allowlisted admin who is in the same game.
+
+    This reports submitted choices, not necessarily effective actions (blocked
+    actors, protection and mafia vote resolution are decided later).
+    """
+    admins = configured_admin_ids()
+    eligible = admins.intersection(game.get("players", {}))
+    if not eligible or not game.get("started_at"):
+        return 0
+    actor = _event_player(game, actor_id)
+    if actor_id and not actor:
+        return 0
+    payload = {
+        "group": str(game.get("admin_group_title") or chat_id),
+        "round_id": int(game.get("round_id", 0)),
+        "actor": actor,
+        "action": str(action),
+        "mode": mode,
+        "event_key": str(event_key),
+        "targets": [p for tid in targets if (p := _event_player(game, tid)) is not None],
+    }
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        rows = await conn.fetch("""
+            SELECT admin_id FROM mafia_admin_watchers
+            WHERE armed = TRUE AND admin_id = ANY($1::BIGINT[])
+        """, list(eligible))
+        for row in rows:
+            await conn.execute("""
+                INSERT INTO mafia_admin_night_events
+                    (admin_id, chat_id, game_started_at, round_id, actor_id, event_key, payload)
+                VALUES ($1, $2, $3, $4, $5, $6, $7::JSONB)
+                ON CONFLICT (admin_id, chat_id, game_started_at, round_id, actor_id, event_key)
+                DO NOTHING
+            """, int(row["admin_id"]), int(chat_id), int(game["started_at"] * 1000),
+                 int(game.get("round_id", 0)), int(actor_id or 0), str(event_key),
+                 json.dumps(payload, ensure_ascii=False))
     return len(rows)
