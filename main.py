@@ -1570,6 +1570,7 @@ async def registration_timeout(chat_id, round_id):
 
 async def cleanup_registration_messages(chat_id, game):
     ids = [game.pop("countdown_message_id", None), game.pop("lobby_message_id", None)]
+    ids.extend(game.pop("registration_notice_ids", []))
     async def delete_one(mid):
         try:
             await bot.delete_message(chat_id, mid)
@@ -2130,7 +2131,7 @@ def get_roles(count, cfg=None):
 
 ROLE_DESCRIPTIONS_RU = {
     ROLE_TOWNIE: "Твоя задача вычислить мафию и на городском собрании линчевать виновных.",
-    ROLE_DON: "Твоя задача руководить мафией, подчинять семью своей воле и уничтожать всех, кто стоит на пути.",
+    ROLE_DON: "Ты руководишь мафией и выбираешь жертву вместе с семьёй. Твой голос считается за два, а при равенстве голосов твой выбор решающий.",
     ROLE_MAFIA: "Твоя задача подчиняться Дону и убивать всех, кто стоит на твоём пути. Однажды ты тоже сможешь стать Доном.",
     ROLE_DETECTIVE: "Главный городской защитник и гроза мафии...",
     ROLE_SERGEANT: "Помощник комиссара Каттани. Он будет информировать тебя о своих действиях и держать в курсе событий. Если комиссар погибнет - ты займёшь его место.",
@@ -2151,7 +2152,7 @@ ROLE_DESCRIPTIONS_EN = {
     ROLE_DON: (
         "You are the Don of the mafia.\n\n"
         "Each night choose a victim together with the rest of the mafia.\n\n"
-        "Your vote breaks a tie if the mafia family disagrees on the victim."
+        "Your vote counts as two; if the weighted vote is tied, your choice breaks the tie."
     ),
     ROLE_MAFIA: (
         "You are part of the mafia team.\n\n"
@@ -2214,7 +2215,7 @@ ROLE_DESCRIPTIONS_KK = {
     ROLE_DON: (
         "Сен — мафияның Донсың.\n\n"
         "Әр түні басқа мафия мүшелерімен бірге құрбан таңда.\n\n"
-        "Мафия құрбанды таңдауда тең түссе, сенің дауысың шешуші болады."
+        "Сенің дауысың екі дауысқа тең. Дауыстар саны тең болса, сенің таңдауың шешуші болады."
     ),
     ROLE_MAFIA: (
         "Сен мафия командасындасың.\n\n"
@@ -3779,9 +3780,12 @@ NO_SELF_ACTIONS = {
     "detective", "maniac", "hooker", "hobo", "journalist", "bodyguard"
 }
 
+# Strict role-by-role night sequence. Mafia/Don always act LAST.
+# Order of selecting actions does not change resolution priorities: the Hooker
+# still blocks, the Doctor still heals and the Bodyguard still intercepts.
 NIGHT_ACTION_ORDER = [
-    "mafia", "detective", "doctor", "hooker",
-    "maniac", "hobo", "lawyer", "journalist", "bodyguard",
+    "doctor", "hooker", "bodyguard", "detective", "hobo",
+    "lawyer", "journalist", "maniac", "mafia",
 ]
 
 ACTION_PROMPTS = {
@@ -3891,10 +3895,148 @@ def night_status(game):
     return "\n".join(lines)
 
 
-async def night_phase(chat_id):
-    if chat_id not in games:
+def available_night_stages(game):
+    """Only roles present and alive receive a stage; Mafia/Don share one stage."""
+    return [action for action in NIGHT_ACTION_ORDER if expected_actors(game, action)]
+
+
+def night_stage_duration(game):
+    """Give each active role a reasonable choice window; respect configured night time.
+
+    With sequential phases a single global 30-second timer would make later
+    roles unable to act. The configured night time is distributed across
+    active roles, with at least 20 seconds per role.
+    """
+    stages = game.get("night_stages", [])
+    configured = max(1, int(game_cfg(game)["timings"].get("night", NIGHT_TIME)))
+    return max(20, (configured + max(1, len(stages)) - 1) // max(1, len(stages)))
+
+
+async def send_current_night_prompts(chat_id, game, action, round_id, stage_index):
+    """Send buttons ONLY to the active role, never to future roles."""
+    async def send_action(actor_id):
+        if (games.get(chat_id) is not game or game.get("phase") != "night"
+                or game.get("round_id") != round_id
+                or game.get("night_stage_index") != stage_index):
+            return
+        title, _ = ACTION_PROMPTS[action]
+        try:
+            if action == "detective":
+                lang = game_lang(game)
+                question = {
+                    "kk": "🕵🏻 КОМИССАР КАТТАНИ\n\nБүгін түнде не істейсің?",
+                    "ru": "🕵🏻 КОМИССАР КАТТАНИ\n\nЧто ты сделаешь этой ночью?",
+                    "en": "🕵🏻 COMMISSIONER\n\nWhat will you do tonight?",
+                }.get(lang)
+                if question is None:
+                    question = await auto_translate("What will you do tonight?", lang)
+                msg = await bot.send_message(actor_id, question, reply_markup=detective_mode_keyboard(game))
+            else:
+                targets = action_targets(game, action, actor_id)
+                if not targets:
+                    game["night_actions"][action][actor_id] = None
+                    await bot.send_message(actor_id, f"{title}\n\nНет доступных целей.")
+                    return
+                msg = await bot.send_message(
+                    actor_id, await night_dm_prompt(game, action),
+                    reply_markup=night_keyboard(game, targets, action),
+                )
+            track_phase_prompt(game, msg, "night")
+            if (games.get(chat_id) is not game or game.get("phase") != "night"
+                    or game.get("night_stage_index") != stage_index):
+                # The next stage may already have opened. Close ONLY this stale
+                # message, not every current-stage prompt.
+                complete_phase_prompt(game, msg)
+                try:
+                    await bot.edit_message_reply_markup(
+                        chat_id=actor_id, message_id=msg.message_id, reply_markup=None,
+                    )
+                except Exception:
+                    pass
+        except Exception as exc:
+            print(f"[NIGHT STAGE DM] chat={chat_id} actor={actor_id} action={action}: {exc!r}")
+            # An unreachable DM cannot block the whole game.
+            game["night_actions"][action][actor_id] = None
+
+    await run_limited(expected_actors(game, action), send_action)
+
+
+async def start_next_night_stage(chat_id, expected_round=None, expected_stage=None):
+    """Advance exactly once, close previous buttons, then open the next role."""
+    game = games.get(chat_id)
+    if not game or game.get("phase") != "night":
         return
-    game = games[chat_id]
+    if expected_round is not None and game.get("round_id") != expected_round:
+        return
+    if expected_stage is not None and game.get("night_stage_index") != expected_stage:
+        return
+    if game.get("night_stage_advancing"):
+        return
+    game["night_stage_advancing"] = True
+    await cancel_timer(game)
+    await close_phase_prompts(game, "night")
+    if games.get(chat_id) is not game or game.get("phase") != "night":
+        return
+
+    stage_index = game.get("night_stage_index", -1) + 1
+    game["night_stage_index"] = stage_index
+    stages = game.get("night_stages", [])
+    if stage_index >= len(stages):
+        game["night_stage"] = None
+        # All stages have finished: only now calculate killings, protection,
+        # detective reports, and transition to morning.
+        await resolve_night(chat_id)
+        return
+
+    action = stages[stage_index]
+    game["night_stage"] = action
+    game["night_stage_advancing"] = False
+    round_id = game["round_id"]
+    seconds = night_stage_duration(game)
+    start_timer(game, night_stage_timeout(chat_id, round_id, stage_index, seconds))
+    await send_current_night_prompts(chat_id, game, action, round_id, stage_index)
+    await try_resolve_night(chat_id)
+
+
+async def night_stage_timeout(chat_id, round_id, stage_index, seconds):
+    try:
+        await asyncio.sleep(seconds)
+    except asyncio.CancelledError:
+        return
+    game = games.get(chat_id)
+    if (not game or game.get("phase") != "night"
+            or game.get("round_id") != round_id
+            or game.get("night_stage_index") != stage_index
+            or game.get("night_stage_advancing")):
+        return
+    action = game.get("night_stage")
+    if not action:
+        return
+    if action == "mafia":
+        don_ids = [pid for pid in expected_actors(game, "mafia")
+                   if game["players"][pid].get("role") == ROLE_DON]
+        if don_ids and all(pid not in game["night_actions"]["mafia"] for pid in don_ids):
+            lang = game_lang(game)
+            text = {
+                "kk": "🚫 🤵🏻 Дон бүгінгі шайқасқа қатысқысы келмеді.",
+                "ru": "🚫 🤵🏻 Дон не хочет участвовать в наших баталиях.",
+                "en": "🚫 🤵🏻 The Don chose not to take part tonight.",
+            }.get(lang)
+            if text is None:
+                text = await auto_translate("The Don chose not to take part tonight.", lang)
+            try:
+                await bot.send_message(chat_id, text)
+            except Exception as exc:
+                print(f"[DON INACTIVITY NOTICE] {exc!r}")
+    for pid in expected_actors(game, action):
+        game["night_actions"][action].setdefault(pid, None)
+    await start_next_night_stage(chat_id, round_id, stage_index)
+
+
+async def night_phase(chat_id):
+    game = games.get(chat_id)
+    if game is None:
+        return
     if game.get("day", 0) >= 2:
         if await eliminate_inactive_players(chat_id, game):
             if await check_winner(chat_id):
@@ -3902,13 +4044,11 @@ async def night_phase(chat_id):
     await cancel_timer(game)
     await close_vote_reactions(chat_id, game)
     await close_phase_prompts(game)
-
-    # Release the previous Hooker block, then immediately close the group chat.
     await clear_expired_hooker_block(chat_id, game)
     game["phase"] = "night"
     game["night_resolution_started"] = False
     game["round_id"] += 1
-    current_round = game["round_id"]
+    round_id = game["round_id"]
     game["night_actions"] = {
         "mafia": {}, "doctor": {}, "detective": {}, "sergeant": {},
         "maniac": {}, "hooker": {}, "lawyer": {}, "hobo": {},
@@ -3917,64 +4057,17 @@ async def night_phase(chat_id):
     game["detective_modes"] = {}
     game["journalist_first"] = {}
     game["night_announced"] = set()
+    game["night_stages"] = available_night_stages(game)
+    game["night_stage_index"] = -1
+    game["night_stage"] = None
+    game["night_stage_advancing"] = False
 
-    # IMPORTANT: mute first so nobody can talk after night begins.
     await apply_night_mutes(chat_id, game)
-
-    # The timer starts before Telegram API calls. Otherwise the second night can
-    # appear frozen when 20 players must be messaged sequentially.
-    start_timer(game, night_timeout(chat_id, current_round))
-
-    # Night banner and living-player roster belong at the START of the night,
-    # not after all DM requests (a fast round could previously skip them).
     await send_night_banner(chat_id, game)
-    if chat_id not in games or game.get("phase") != "night" or game.get("round_id") != current_round:
+    if games.get(chat_id) is not game or game.get("phase") != "night" or game.get("round_id") != round_id:
         return
-    await send_alive_roster(chat_id, game, int(game_cfg(game)["timings"].get("night", NIGHT_TIME)))
-
-    async def send_action(item):
-        action, actor_id = item
-        if chat_id not in games or game.get("phase") != "night" or game.get("round_id") != current_round:
-            return
-        title, prompt = ACTION_PROMPTS[action]
-        try:
-            if action == "detective":
-                lang = game_lang(game)
-                detective_question = {"kk": "🕵🏻 КОМИССАР КАТТАНИ\n\nБүгін түнде не істейсің?",
-                                      "ru": "🕵🏻 КОМИССАР КАТТАНИ\n\nЧто ты сделаешь этой ночью?",
-                                      "en": "🕵🏻 COMMISSIONER\n\nWhat will you do tonight?"}.get(lang)
-                if detective_question is None:
-                    detective_question = await auto_translate("What will you do tonight?", lang)
-                sent_prompt = await bot.send_message(actor_id, detective_question, reply_markup=detective_mode_keyboard(game))
-                track_phase_prompt(game, sent_prompt, "night")
-                if game.get("phase") != "night" or game.get("round_id") != current_round:
-                    await close_phase_prompts(game, "night")
-            else:
-                targets = action_targets(game, action, actor_id)
-                if targets:
-                    sent_prompt = await bot.send_message(
-                        actor_id, await night_dm_prompt(game, action),
-                        reply_markup=night_keyboard(game, targets, action),
-                    )
-                    track_phase_prompt(game, sent_prompt, "night")
-                    if game.get("phase") != "night" or game.get("round_id") != current_round:
-                        await close_phase_prompts(game, "night")
-                else:
-                    # Only record a skipped action when there REALLY are no targets.
-                    await bot.send_message(actor_id, f"{title}\n\nНет доступных целей.")
-                    game["night_actions"][action][actor_id] = None
-        except Exception as exc:
-            print(f"[NIGHT ACTION SEND ERROR] chat={chat_id} user={actor_id} action={action}: {exc!r}")
-            # DM blocked: mark as skipped, do not freeze the entire round.
-            game["night_actions"][action][actor_id] = None
-
-    tasks = [(action, pid) for action in NIGHT_ACTION_ORDER for pid in expected_actors(game, action) if pid is not None]
-    await run_limited(tasks, send_action)
-    if chat_id not in games or games[chat_id]["phase"] != "night" or games[chat_id]["round_id"] != current_round:
-        return
-    await try_resolve_night(chat_id)
-    if chat_id not in games or games[chat_id]["phase"] != "night":
-        return
+    await send_alive_roster(chat_id, game, night_stage_duration(game) * len(game["night_stages"]))
+    await start_next_night_stage(chat_id, round_id, -1)
 
 
 @dp.callback_query(lambda c: (c.data and c.data.startswith("detective_mode:")))
@@ -4001,7 +4094,8 @@ async def detective_mode_action(callback: CallbackQuery):
     if not game or game.get("phase") != "night" or game.get("round_id") != round_id:
         await reject_expired_choice(callback, game)
         return
-    if not prompt_is_current(game, callback.message, "night"):
+    if (game.get("night_stage") != "detective" or game.get("night_stage_advancing")
+            or not prompt_is_current(game, callback.message, "night")):
         await reject_expired_choice(callback, game)
         return
     player = game["players"].get(user_id)
@@ -4064,8 +4158,9 @@ async def night_action(callback: CallbackQuery):
         await localized_callback_answer(callback, "💀 Ты мёртв.", show_alert=True)
         return
 
-    if action not in NIGHT_ACTION_ORDER:
-        await localized_callback_answer(callback, "❌ Это действие больше недоступно.", show_alert=True)
+    if (action not in NIGHT_ACTION_ORDER or game.get("night_stage") != action
+            or game.get("night_stage_advancing")):
+        await reject_expired_choice(callback, game)
         return
     expected_action = ROLE_TO_ACTION.get(player["role"])
     allowed = expected_action == action
@@ -4170,75 +4265,71 @@ async def night_action(callback: CallbackQuery):
 
 
 async def try_resolve_night(chat_id):
-    if chat_id not in games:
+    """Finish only the current role stage, never skip future roles."""
+    game = games.get(chat_id)
+    if not game or game.get("phase") != "night" or game.get("night_stage_advancing"):
         return
-    game = games[chat_id]
-    if game["phase"] != "night" or game.get("night_resolution_started"):
+    action = game.get("night_stage")
+    if not action:
         return
-    for action in NIGHT_ACTION_ORDER:
-        for player_id in expected_actors(game, action):
-            if player_id not in game["night_actions"][action]:
-                return
-    await resolve_night(chat_id)
+    if any(pid not in game["night_actions"][action] for pid in expected_actors(game, action)):
+        return
+    await start_next_night_stage(chat_id, game["round_id"], game["night_stage_index"])
 
 
-async def night_timeout(chat_id, round_id):
-    if chat_id not in games:
-        return
-    game = games[chat_id]
-    try:
-        await asyncio.sleep(int(game_cfg(game)["timings"].get("night", NIGHT_TIME)))
-    except asyncio.CancelledError:
-        return
-    if chat_id not in games:
-        return
-    game = games[chat_id]
-    if game["phase"] != "night" or game["round_id"] != round_id:
-        return
-
-    # Unanswered private prompts are edited in place by resolve_night.
-    # Report missing Don action once, without revealing the Don's identity.
-    don_ids = [pid for pid, p in game["players"].items() if p.get("alive") and p.get("role") == ROLE_DON]
-    if don_ids and all(pid not in game["night_actions"].get("mafia", {}) for pid in don_ids):
-        lang = game_lang(game)
-        text = {"kk": "🚫 🤵🏻 Дон бүгінгі шайқасқа қатысқысы келмеді.",
-                "ru": "🚫 🤵🏻 Дон не хочет участвовать в наших баталиях.",
-                "en": "🚫 🤵🏻 The Don chose not to take part tonight."}.get(lang)
-        if text is None:
-            text = await auto_translate("The Don chose not to take part tonight.", lang)
-        await bot.send_message(chat_id, text)
-
-    await resolve_night(chat_id)
 
 def _choose_mafia_target(game, na, blocked_ids):
+    """Resolve the family's kill vote with the Don's weighted ballot.
+
+    Each ordinary mafioso casts one vote; the Don casts two. If the highest
+    weighted totals tie, the Don's chosen target wins ONLY when it is one of
+    the tied leaders. Without such a Don vote, a tie means no killing target.
+    A blocked player has no vote. The Don does not override a higher total.
+
+    Returns (victim_user_id, executor_user_id), or (None, None).
+    """
     votes = {}
     voters_by_target = {}
+    don_choice = None
+    don_id = None
+    mafia_ballots = na.get("mafia", {})
+
     for mafia in alive_mafia(game):
         mid = get_player_id(game, mafia)
         if mid in blocked_ids:
             continue
-        tid = na.get("mafia", {}).get(mid)
-        if not tid:
+        target_id = mafia_ballots.get(mid)
+        if target_id is None:
             continue
-        votes[tid] = votes.get(tid, 0) + 1
-        voters_by_target.setdefault(tid, []).append(mid)
+        target_player = game["players"].get(target_id)
+        if not target_player or not target_player.get("alive"):
+            continue
+        if is_mafia_role(target_player.get("role")):
+            continue
+
+        is_don = mafia.get("role") == ROLE_DON
+        votes[target_id] = votes.get(target_id, 0) + (2 if is_don else 1)
+        voters_by_target.setdefault(target_id, []).append(mid)
+        if is_don:
+            don_choice = target_id
+            don_id = mid
+
     if not votes:
         return None, None
-    max_votes = max(votes.values())
-    leaders = [tid for tid, count in votes.items() if count == max_votes]
+
+    highest = max(votes.values())
+    leaders = [target_id for target_id, total in votes.items() if total == highest]
     if len(leaders) == 1:
-        target = leaders[0]
+        target_id = leaders[0]
+    elif don_choice in leaders:
+        target_id = don_choice
     else:
-        # Don's choice is decisive when the family splits evenly.
-        don_id = next((pid for pid,p in game["players"].items() if p.get("alive") and p.get("role") == ROLE_DON and pid not in blocked_ids), None)
-        don_choice = na.get("mafia", {}).get(don_id) if don_id else None
-        target = don_choice if don_choice in leaders else None
-    if target is None:
+        # Without the Don's decisive ballot, a split family makes no kill.
         return None, None
-    possible_executors = voters_by_target.get(target, [])
-    don_exec = next((pid for pid in possible_executors if game["players"][pid].get("role") == ROLE_DON), None)
-    executor = don_exec or (random.choice(possible_executors) if possible_executors else None)
-    return target, executor
+
+    executors = voters_by_target[target_id]
+    executor_id = don_id if don_id in executors else random.choice(executors)
+    return target_id, executor_id
 
 
 def _apparent_team(game, target_id, lawyer_target_id=None):
@@ -5842,6 +5933,7 @@ async def extend_registration_command(message: Message):
         f"+{REGISTRATION_EXTEND_SECONDS} сек. ко времени регистрации\n\n"
         f"До завершения регистрации осталось {format_registration_time(remaining)}"
     )
+    game.setdefault("registration_notice_ids", []).append(notice.message_id)
     await update_registration_lobby(chat_id, game, remaining)
 
     await asyncio.sleep(10)
