@@ -84,8 +84,7 @@ async def queue_role_snapshots(game, chat_id, group_title, vip_bot_username, rol
     started_at = int(game["started_at"] * 1000)
     pool = await get_pool()
     async with pool.acquire() as conn:
-        rows = await conn.fetch(""
-                                
+        rows = await conn.fetch("""
             SELECT admin_id FROM mafia_admin_watchers
             WHERE armed = TRUE AND admin_id = ANY($1::BIGINT[])
         """, list(eligible))
