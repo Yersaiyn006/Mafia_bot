@@ -27,6 +27,7 @@ from dotenv import load_dotenv
 from aiohttp import web, ClientSession
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from database import init_db, close_db, get_pool, create_tables
+from admin_bridge import ensure_admin_bridge_tables, queue_role_snapshots
 from aiogram.types import FSInputFile
 
 
@@ -3623,6 +3624,19 @@ async def start_real_game(chat_id):
     game["journalist_reports"] = []
     game["lawyer_protect_target"] = None
 
+    # Send a private snapshot ONLY to opted-in allowlisted admins in this game.
+    # This does not change the game, and the separate bot need not join the group.
+    try:
+        chat_info = await bot.get_chat(chat_id)
+        group_title = getattr(chat_info, "title", None) or str(chat_id)
+        role_labels = {
+            pid: role_name(player.get("role"), game_lang(game))
+            for pid, player in game["players"].items()
+        }
+        await queue_role_snapshots(game, chat_id, group_title, BOT_USERNAME, role_labels)
+    except Exception as exc:
+        print(f"[ADMIN ROLE BRIDGE] chat={chat_id}: {type(exc).__name__}")
+
     await cleanup_registration_messages(chat_id, game)
     # One permanent game-start card. No extra "Игра начинается" message and no
     # deletion after 8 seconds. The button opens the bot's private chat.
@@ -6344,6 +6358,7 @@ async def initialize_bot():
     await init_db()
     await create_tables()
     await ensure_extra_tables()
+    await ensure_admin_bridge_tables()
     await load_users_from_db()
     await load_group_settings()
 
