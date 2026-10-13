@@ -1705,7 +1705,7 @@ async def start(message: Message):
             if len(game["players"]) < MIN_PLAYERS:
                 await localized_message_answer(message, f"❌ Нужно минимум {MIN_PLAYERS} игрока.")
                 return
-            await localized_message_answer(message, await localize_game_text(game, "🎭 Игра начинается..."))
+            # start_real_game sends the single persistent True Mafia-style card.
             await start_real_game(chat_id)
             return
         await localized_message_answer(message, 
@@ -3624,17 +3624,42 @@ async def start_real_game(chat_id):
     game["lawyer_protect_target"] = None
 
     await cleanup_registration_messages(chat_id, game)
+    # One permanent game-start card. No extra "Игра начинается" message and no
+    # deletion after 8 seconds. The button opens the bot's private chat.
+    start_lang = game_lang(game)
+    start_cards = {
+        "kk": (
+            "<b>Ойын басталды!</b>\n\n"
+            "Бірнеше секундта бот жекеңе рөлің мен оның сипаттамасын жібереді.",
+            "Рөлімді тексеру",
+        ),
+        "ru": (
+            "<b>Игра началась!</b>\n\n"
+            "Через несколько секунд бот пришлёт тебе в личные сообщения роль и её описание.",
+            "Проверить роль",
+        ),
+        "en": (
+            "<b>The game has started!</b>\n\n"
+            "In a few seconds the bot will send your role and its description privately.",
+            "Check my role",
+        ),
+    }
+    start_text, button_text = start_cards.get(start_lang, start_cards["en"])
+    if start_lang not in start_cards:
+        # Translate static text only, preserving the bold HTML heading.
+        try:
+            start_text = await auto_translate(start_cards["en"][0], start_lang)
+            button_text = await auto_translate(start_cards["en"][1], start_lang)
+        except Exception:
+            start_text, button_text = start_cards["en"]
     start_builder = InlineKeyboardBuilder()
     if BOT_USERNAME:
-        start_builder.button(text="Рөлімді тексеру", url=f"https://t.me/{BOT_USERNAME}")
-    start_notice = await send_localized_message(
-        chat_id,
-        "<b>Ойын басталды!</b>\n\n"
-        "Бірнеше секундта бот жекеңе рөлің мен оның сипаттамасын жібереді.",
+        start_builder.button(text=button_text, url=f"https://t.me/{BOT_USERNAME}")
+    await bot.send_message(
+        chat_id, start_text,
         reply_markup=start_builder.as_markup() if BOT_USERNAME else None,
         parse_mode="HTML",
     )
-    asyncio.create_task(remove_message_later(chat_id, start_notice.message_id, 8))
 
     async def send_role(item):
         player_id, player = item
@@ -3685,6 +3710,24 @@ async def start_real_game(chat_id):
 
 INACTIVE_REMOVAL_THRESHOLD = 2
 
+# Only the roles marked with red crosses in the customer's settings screenshot
+# are subject to the two-day AND two-night inactivity elimination.
+INACTIVITY_ELIGIBLE_ROLES = frozenset({
+    ROLE_DOCTOR,
+    ROLE_DETECTIVE,
+    ROLE_HOBO,
+    ROLE_HOOKER,
+    ROLE_MANIAC,
+    ROLE_LAWYER,
+    ROLE_JOURNALIST,
+    ROLE_BODYGUARD,
+    ROLE_MAYOR,
+})
+
+
+def inactivity_applies_to(role):
+    return role in INACTIVITY_ELIGIBLE_ROLES
+
 
 def mark_player_active(game, user_id):
     player = game.get("players", {}).get(user_id)
@@ -3703,7 +3746,7 @@ def record_night_participation(game):
         if target is not None
     }
     for pid, player in game["players"].items():
-        if not player.get("alive"):
+        if not player.get("alive") or not inactivity_applies_to(player.get("role")):
             continue
         if pid in active_ids:
             mark_player_active(game, pid)
@@ -3716,7 +3759,7 @@ def record_day_participation(game):
         return
     game["activity_day_recorded"] = game.get("day")
     for pid, player in game["players"].items():
-        if not player.get("alive"):
+        if not player.get("alive") or not inactivity_applies_to(player.get("role")):
             continue
         if pid in game.get("votes", {}):
             mark_player_active(game, pid)
@@ -3732,7 +3775,7 @@ async def eliminate_inactive_players(chat_id, game):
     """
     eliminated = []
     for pid, player in game["players"].items():
-        if not player.get("alive"):
+        if not player.get("alive") or not inactivity_applies_to(player.get("role")):
             continue
         if (player.get("inactive_nights", 0) >= INACTIVE_REMOVAL_THRESHOLD
                 and player.get("inactive_days", 0) >= INACTIVE_REMOVAL_THRESHOLD):
