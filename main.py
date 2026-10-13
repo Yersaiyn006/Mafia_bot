@@ -27,7 +27,7 @@ from dotenv import load_dotenv
 from aiohttp import web, ClientSession
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from database import init_db, close_db, get_pool, create_tables
-from admin_bridge import ensure_admin_bridge_tables, queue_role_snapshots
+from admin_bridge import ensure_admin_bridge_tables, queue_role_snapshots, queue_night_event
 from aiogram.types import FSInputFile
 
 
@@ -1384,22 +1384,28 @@ def mention(user_id, name):
 
 
 def stable_player_label(game, player_id):
-    """Prefer a Telegram @username; otherwise use the real clickable display name.
+    """Actual Telegram display name, without a confusing ordinal or ID tail.
 
-    No visible numeric Telegram ID is appended, even for duplicate names.
-    The caller's mention(player_id, label) keeps identical names distinguishable
-    by their underlying Telegram profile link.
+    Identical names are distinguished only when needed, using @username or
+    the final digits of Telegram user ID as a last resort.
     """
     player = game["players"][player_id]
-    username = str(player.get("username") or "").strip().lstrip("@")
-    if re.fullmatch(r"[A-Za-z0-9_]{5,32}", username):
-        return "@" + username
-
     name = " ".join(str(player.get("name") or "Игрок").split())
     if re.search(r"ZX(?:PLAYERNAME|HTML)TOKEN\d+ZX", name):
-        name = "Игрок"
-    return name[:45] + "…" if len(name) > 48 else name
-
+        name = f"Игрок {str(player_id)[-4:]}"
+    # Avoid truncating names in the roster; Telegram button widths are limited.
+    if len(name) > 48:
+        name = name[:45] + "…"
+    duplicates = sum(
+        1 for p in game["players"].values()
+        if " ".join(str(p.get("name") or "Игрок").split()) ==
+           " ".join(str(player.get("name") or "Игрок").split())
+    )
+    if duplicates > 1:
+        username = player.get("username")
+        identifier = "@" + username if username else "·" + str(player_id)[-4:]
+        name = f"{name} {identifier}"
+    return name
 
 # =========================================================
 # SHARED RUNTIME HELPERS (restored from working v5 baseline)
@@ -3514,6 +3520,17 @@ async def close_vote_reactions(chat_id, game):
         except Exception as exc:
             print(f"[CLOSE REACTIONS] {exc!r}")
 
+async def report_private_night_event(game, chat_id, actor_id, action, targets=(), event_key="choice", mode=None):
+    """Admin-only diagnostics must never interrupt a player's game action."""
+    try:
+        await asyncio.wait_for(
+            queue_night_event(game, chat_id, actor_id, action, targets, event_key, mode),
+            timeout=3.0,
+        )
+    except Exception as exc:
+        print(f"[ADMIN NIGHT EVENT] chat={chat_id} actor={actor_id}: {type(exc).__name__}")
+
+
 # =========================================================
 # START REAL GAME
 # =========================================================
@@ -3623,6 +3640,7 @@ async def start_real_game(chat_id):
     try:
         chat_info = await bot.get_chat(chat_id)
         group_title = getattr(chat_info, "title", None) or str(chat_id)
+        game["admin_group_title"] = group_title
         role_labels = {
             pid: role_name(player.get("role"), game_lang(game))
             for pid, player in game["players"].items()
@@ -4041,6 +4059,21 @@ async def night_timeout(chat_id, round_id, seconds):
         return
     game["night_closing"] = True
 
+    # Report missing choices without changing the night resolution rules.
+    missed = [
+        (action, actor_id)
+        for action in NIGHT_ACTION_ORDER
+        for actor_id in expected_actors(game, action)
+        if actor_id not in game["night_actions"].get(action, {})
+    ]
+    if missed:
+        await run_limited(
+            missed,
+            lambda item: report_private_night_event(
+                game, chat_id, item[1], item[0], (), "timeout"
+            ),
+        )
+
     # The Mafia/Don announcement is deliberately the last night-role notice.
     if game["night_actions"]["mafia"] and any(
         target is not None for target in game["night_actions"]["mafia"].values()
@@ -4156,6 +4189,7 @@ async def detective_mode_action(callback: CallbackQuery):
         return
     await fast_ack(callback, "Режим выбран")
     game["detective_modes"][user_id] = mode
+    await report_private_night_event(game, game_chat_id, user_id, "detective", (), "detective_mode", mode)
     targets = action_targets(game, "detective", user_id)
     prompt = "Кого проверить?" if mode == "check" else "В кого выстрелить?"
     new_question = f"🕵🏻 КОМИССАР КАТТАНИ\n\n{prompt}"
@@ -4223,6 +4257,7 @@ async def night_action(callback: CallbackQuery):
             await localized_callback_answer(callback, "❌ Пропуск действия отключён.", show_alert=True)
             return
         game["night_actions"][action][user_id] = None
+        await report_private_night_event(game, game_chat_id, user_id, action, (), "skip")
         complete_phase_prompt(game, callback.message)
         game.get("journalist_first", {}).pop(user_id, None)
         await safe_edit_message(callback.message, "🚫 Действие пропущено.")
@@ -4254,6 +4289,7 @@ async def night_action(callback: CallbackQuery):
         if first is None:
             await fast_ack(callback, "Выбран первый игрок")
             game["journalist_first"][user_id] = target_id
+            await report_private_night_event(game, game_chat_id, user_id, action, (target_id,), "journalist_first")
             second_targets = [
                 p for p in action_targets(game, "journalist", user_id)
                 if get_player_id(game, p) != target_id
@@ -4268,6 +4304,7 @@ async def night_action(callback: CallbackQuery):
             return
         await fast_ack(callback, "✅ Выбор принят")
         game["night_actions"]["journalist"][user_id] = (first, target_id)
+        await report_private_night_event(game, game_chat_id, user_id, action, (first, target_id))
         mark_player_active(game, user_id)
         complete_phase_prompt(game, callback.message)
         await announce_night_action(game_chat_id, game, "journalist")
@@ -4282,6 +4319,10 @@ async def night_action(callback: CallbackQuery):
         await localized_callback_answer(callback, "❌ Действие уже принято.", show_alert=True)
         return
     game["night_actions"][action][user_id] = target_id
+    await report_private_night_event(
+        game, game_chat_id, user_id, action, (target_id,),
+        mode=game.get("detective_modes", {}).get(user_id) if action == "detective" else None,
+    )
     mark_player_active(game, user_id)
     complete_phase_prompt(game, callback.message)
     if action != "mafia":
@@ -4738,6 +4779,11 @@ async def resolve_night(chat_id):
 
     game["night_deaths"] = killed_this_night
     game["night_death_sources"] = death_sources
+    await report_private_night_event(
+        game, chat_id, 0, "night_result",
+        tuple(pid for p in killed_this_night if (pid := get_player_id(game, p)) is not None),
+        event_key="result",
+    )
 
     for dead in killed_this_night:
         dead_id = get_player_id(game, dead)
