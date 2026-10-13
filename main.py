@@ -1029,6 +1029,13 @@ async def ensure_extra_tables():
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             )
         """)
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS mafia_next_game_alerts (
+                chat_id BIGINT NOT NULL,
+                user_id BIGINT NOT NULL,
+                PRIMARY KEY (chat_id, user_id)
+            )
+        """)
 
 
 async def get_chat_diamonds(chat_id):
@@ -1096,6 +1103,173 @@ async def weekly_top(chat_id, limit=10):
             LIMIT $2
         """, chat_id, int(limit))
     return rows
+
+
+async def set_next_game_alert(chat_id, user_id, enabled):
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        if enabled:
+            await conn.execute("""
+                INSERT INTO mafia_next_game_alerts(chat_id, user_id)
+                VALUES($1, $2) ON CONFLICT DO NOTHING
+            """, chat_id, user_id)
+        else:
+            await conn.execute("""
+                DELETE FROM mafia_next_game_alerts WHERE chat_id=$1 AND user_id=$2
+            """, chat_id, user_id)
+
+
+async def notify_next_game_subscribers(chat_id, chat_title):
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            "DELETE FROM mafia_next_game_alerts WHERE chat_id=$1 RETURNING user_id", chat_id
+        )
+    for row in rows:
+        uid = row["user_id"]
+        lang = get_lang(uid)
+        text = {
+            "kk": f"🎭 {chat_title} тобында жаңа ойынға тіркелу басталды!",
+            "ru": f"🎭 В группе «{chat_title}» открыта регистрация в новую игру!",
+            "en": f"🎭 Registration for a new game is open in {chat_title}!",
+        }.get(lang, f"🎭 New Mafia game in {chat_title}!")
+        try:
+            await bot.send_message(uid, text)
+        except Exception as exc:
+            print(f"[NEXT GAME ALERT] user={uid}: {exc!r}")
+
+
+@dp.callback_query(lambda c: c.data and c.data.startswith("next_alert:"))
+async def next_game_alert_callback(callback: CallbackQuery):
+    try:
+        _, mode, chat_text = callback.data.split(":", 2)
+        chat_id = int(chat_text)
+    except (ValueError, AttributeError):
+        await callback.answer("Invalid notification", show_alert=True)
+        return
+    if mode not in ("on", "off"):
+        await callback.answer("Invalid notification", show_alert=True)
+        return
+    await set_next_game_alert(chat_id, callback.from_user.id, mode == "on")
+    lang = get_lang(callback.from_user.id)
+    answer = {
+        "kk": "🔔 Хабарлама қосылды" if mode == "on" else "🔕 Хабарлама өшірілді",
+        "ru": "🔔 Сообщу о следующей игре" if mode == "on" else "🔕 Уведомление отменено",
+        "en": "🔔 Next-game alert enabled" if mode == "on" else "🔕 Alert disabled",
+    }.get(lang, "🔔 Alert updated")
+    await callback.answer(answer)
+    if callback.message:
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+
+
+def finished_game_keyboard(chat_id, user_id):
+    lang = get_lang(user_id)
+    b = InlineKeyboardBuilder()
+    b.button(text={"kk": "🛒 Дүкен", "ru": "🛒 Магазин", "en": "🛒 Shop"}.get(lang, "🛒 Shop"), callback_data="menu:shop")
+    b.button(text={"kk": "💵 Сатып алу", "ru": "Купить 💵", "en": "Buy 💵"}.get(lang, "Buy 💵"), callback_data="menu:buy_money")
+    b.button(text={"kk": "💎 Сатып алу", "ru": "Купить 💎", "en": "Buy 💎"}.get(lang, "Buy 💎"), callback_data="menu:buy_diamond")
+    b.button(text={"kk": "🔔 Келесі ойын туралы хабарлау", "ru": "🔔 Оповестить о новой игре", "en": "🔔 Notify me of next game"}.get(lang, "🔔 Next game"), callback_data=f"next_alert:on:{chat_id}")
+    b.adjust(1, 2, 1)
+    return b.as_markup()
+
+
+# A Telegram message is not automatically invalidated when a phase changes.
+# Track private prompts, and remove their inline buttons on phase completion.
+PHASE_LATE_TEXT = {
+    "kk": "⏱ Сен кешіктің. Бұл таңдау аяқталды.",
+    "ru": "⏱ Ты опоздал(а). Время выбора истекло.",
+    "en": "⏱ Too late. This selection has ended.",
+}
+
+
+def late_text(game):
+    return PHASE_LATE_TEXT.get(game_lang(game), PHASE_LATE_TEXT["en"])
+
+
+def track_phase_prompt(game, message, phase):
+    if message is None:
+        return
+    game.setdefault("phase_prompts", []).append({
+        "chat_id": message.chat.id, "message_id": message.message_id,
+        "phase": phase, "round_id": game["round_id"],
+        "text": message.text or "", "completed": False,
+    })
+
+
+def prompt_is_current(game, message, phase):
+    if message is None:
+        return False
+    return any(
+        not p["completed"] and p["phase"] == phase
+        and p["round_id"] == game["round_id"]
+        and p["chat_id"] == message.chat.id
+        and p["message_id"] == message.message_id
+        for p in game.get("phase_prompts", [])
+    )
+
+
+def update_phase_prompt_text(game, message, text):
+    if not message:
+        return
+    for prompt in game.get("phase_prompts", []):
+        if prompt["chat_id"] == message.chat.id and prompt["message_id"] == message.message_id:
+            prompt["text"] = text
+
+
+def complete_phase_prompt(game, message):
+    if not message:
+        return
+    for prompt in game.get("phase_prompts", []):
+        if prompt["chat_id"] == message.chat.id and prompt["message_id"] == message.message_id:
+            prompt["completed"] = True
+
+
+async def close_phase_prompts(game, phase=None):
+    prompts = game.get("phase_prompts", [])
+    targets = [p for p in prompts if not p["completed"] and (phase is None or p["phase"] == phase)]
+    for p in targets:
+        p["completed"] = True
+    async def close(p):
+        try:
+            # Keep the question in the same bubble; replace buttons with text.
+            old = p["text"]
+            new = f"{old}\n\n{late_text(game)}" if old else late_text(game)
+            await bot.edit_message_text(new, chat_id=p["chat_id"], message_id=p["message_id"], reply_markup=None)
+        except Exception:
+            try:
+                await bot.edit_message_reply_markup(chat_id=p["chat_id"], message_id=p["message_id"], reply_markup=None)
+            except Exception:
+                pass
+    await run_limited(targets, close)
+    game["phase_prompts"] = [p for p in prompts if not p["completed"]]
+
+
+async def reject_expired_choice(callback, game=None):
+    if callback.message and callback.message.chat.type == "private":
+        # Old buttons may outlive a game or a Render restart. Close on click.
+        if callback.message.reply_markup:
+            try:
+                text = callback.message.text or ""
+                lang = game_lang(game) if game else get_lang(callback.from_user.id)
+                closed_text = PHASE_LATE_TEXT.get(lang, PHASE_LATE_TEXT["en"])
+                if "⏱" not in text[-90:]:
+                    text += "\n\n" + closed_text
+                await callback.message.edit_text(text, reply_markup=None)
+            except Exception:
+                try:
+                    await callback.message.edit_reply_markup(reply_markup=None)
+                except Exception:
+                    pass
+    lang = game_lang(game) if game else get_lang(callback.from_user.id)
+    msg = {
+        "kk": "⏱ Бұл дауыс беру аяқталды",
+        "ru": "⏱ Голосование или выбор уже завершены",
+        "en": "⏱ This vote or selection has ended",
+    }.get(lang, "⏱ Selection closed")
+    await callback.answer(msg, show_alert=False)
 
 
 # =========================================================
@@ -1406,6 +1580,9 @@ async def cleanup_registration_messages(chat_id, game):
 
 
 async def set_member_muted(chat_id, user_id, muted):
+    # Telegram cannot restrict administrators. Do not repeatedly try.
+    if await is_group_admin(chat_id, user_id):
+        return
     try:
         await bot.restrict_chat_member(
             chat_id, user_id,
@@ -1668,6 +1845,7 @@ async def create_game(message: Message):
         except Exception:
             pass
     start_timer(game, registration_timeout(chat_id, game["round_id"]))
+    asyncio.create_task(notify_next_game_subscribers(chat_id, message.chat.title or "Mafia"))
 
 
 # =========================================================
@@ -3123,7 +3301,9 @@ async def successful_payment_handler(message: Message):
 # =========================================================
 
 def alive_roster_text(game):
-    lines = ["<b>Тірі ойыншылар:</b>"]
+    lang = game_lang(game)
+    heading = {"kk": "Тірі ойыншылар:", "ru": "Живые игроки:", "en": "Living players:"}.get(lang, "Living players:")
+    lines = [f"<b>{heading}</b>"]
     for i, (pid, player) in enumerate(
         [(pid, p) for pid, p in game["players"].items() if p["alive"]], 1
     ):
@@ -3134,7 +3314,7 @@ def alive_roster_text(game):
 def role_summary_text(game):
     counts = {}
     for p in alive_players(game):
-        label = ROLE_NAMES_KK.get(p["role"], ROLE_NAMES.get(p["role"], p["role"]))
+        label = role_name(p["role"], game_lang(game))
         counts[label] = counts.get(label, 0) + 1
     return ", ".join(f"{name} - {count}" for name, count in counts.items())
 
@@ -3142,17 +3322,24 @@ def role_summary_text(game):
 async def send_alive_roster(chat_id, game, seconds=None):
     text = alive_roster_text(game)
     if seconds is not None:
-        text += f"\n\n<b>Ұйықтауға {seconds} секунд қалды</b>"
-    await send_localized_message(chat_id, text, parse_mode="HTML")
+        lang = game_lang(game)
+        label = {"kk": f"Ұйықтауға {seconds} секунд қалды", "ru": f"До окончания ночи {seconds} сек.", "en": f"Night ends in {seconds} sec."}.get(lang)
+        if label is None:
+            label = await auto_translate(f"Night ends in {seconds} seconds", lang)
+        text += f"\n\n<b>{esc(label)}</b>"
+    # No auto-translation: the roster contains clickable player names.
+    await bot.send_message(chat_id, text, parse_mode="HTML")
 
 
 async def send_night_banner(chat_id, game):
-    caption = (
-        "🌃 <b>Түн болды</b>\n"
-        "Далаға тек ең батыл және қорықпайтын адамдар шығады. "
-        "Күндіз олардың тірісін санаймыз..."
-    )
-    caption = await localize_game_text(game, caption)
+    lang = game_lang(game)
+    caption = {
+        "kk": "🌃 <b>Түн болды</b>\nДалаға тек батыл адамдар шығады. Таңертең тірілерді санаймыз...",
+        "ru": "🌃 <b>Наступила ночь</b>\nНа улицу выходят самые смелые. Утром пересчитаем живых...",
+        "en": "🌃 <b>Night has fallen</b>\nOnly the brave venture out. We will count the survivors in the morning...",
+    }.get(lang)
+    if caption is None:
+        caption = await auto_translate("🌃 Night has fallen. We will count the survivors in the morning...", lang)
 
     try:
         if NIGHT_GIF_PATH.exists():
@@ -3171,11 +3358,15 @@ async def send_night_banner(chat_id, game):
 
 
 async def send_morning_banner(chat_id, game):
-    caption = (
-        f"🌇 <b>{game['day'] + 1}-ші күн</b>\n"
-        "Күн шығып, өткен түнде төгілген қанды қатырады..."
-    )
-    caption = await localize_game_text(game, caption)
+    lang = game_lang(game)
+    day = game["day"] + 1
+    caption = {
+        "kk": f"🌇 <b>{day}-ші күн</b>\nКүн шығып, өткен түнде төгілген қанды қатырады...",
+        "ru": f"🌇 <b>День {day}</b>\nВосходит солнце, и город узнаёт итоги прошедшей ночи...",
+        "en": f"🌇 <b>Day {day}</b>\nThe sun rises, and the city learns what happened overnight...",
+    }.get(lang)
+    if caption is None:
+        caption = await auto_translate(f"🌇 Day {day}. The sun rises over the city...", lang)
 
     try:
         if MORNING_GIF_PATH.exists():
@@ -3210,6 +3401,128 @@ async def send_night_role_announcements(chat_id, game):
         await send_localized_message(chat_id, text)
 
 
+
+# Group announcements are composed in the selected group language. Do not
+# machine-translate player names or HTML links inside these announcements.
+GAME_PHRASES = {
+    "kk": {
+        "discussion": "🗣️ ТАЛҚЫЛАУ\n\nМафия кім болуы мүмкін екенін талқылаңыздар.\n\n⏱️ Уақыт: {seconds} секунд.",
+        "voting": "⚖️ <b>Кінәлілерді тауып, жазалайтын уақыт келді.</b>\nДауыс беру {seconds} секундқа созылады.\n\n📩 Дауыс беру тірі ойыншылардың жеке чатына жіберілді.",
+        "night_empty": "✨ Бұл түні ешкім өлген жоқ.",
+        "vote_menu": "⚖️ Кімді дарға асқың келеді? Ойыншыны таңда:",
+        "night_mafia": "🤵🏼 Мафия құрбанын таңдауға кірісті...",
+        "night_detective": "🕵🏻 Комиссар Каттани қылмыскерлерді іздеуге кірісті...",
+        "night_hobo": "🧙🏼‍♂️ Бомж біреудің үйіне бөтелке іздеп кетті...",
+        "night_hooker": "💃 Көңілдес таңдаған адамына қонаққа кетті...",
+        "night_maniac": "🔪 Маньяк бұталардың арасына жасырынды...",
+        "night_doctor": "👨🏼‍⚕️ Дәрігер түнгі кезекшілікке шықты...",
+        "night_lawyer": "👨🏼‍💼 Адвокат қорғауға адам таңдады...",
+        "night_journalist": "📰 Журналист тергеу жүргізуге шықты...",
+        "night_bodyguard": "🛡 Оққағар біреуді қорғауға кірісті...",
+        "night_don_check": "🤵🏻 Дон Комиссар Каттаниді іздеуге кірісті...",
+    },
+    "ru": {
+        "discussion": "🗣️ ОБСУЖДЕНИЕ\n\nОбсуждайте, кто может быть мафией.\n\n⏱️ Время: {seconds} секунд.",
+        "voting": "⚖️ <b>Пришло время найти и наказать виновных.</b>\nГолосование длится {seconds} секунд.\n\n📩 Голосование отправлено живым игрокам в личные сообщения.",
+        "night_empty": "✨ Этой ночью никто не погиб.",
+        "vote_menu": "⚖️ Кого ты хочешь линчевать? Выбери игрока:",
+        "night_mafia": "🤵🏼 Мафия отправилась выбирать жертву...",
+        "night_detective": "🕵🏻 Комиссар Каттани начал расследование...",
+        "night_hobo": "🧙🏼‍♂️ Бомж отправился искать бутылку в чужом доме...",
+        "night_hooker": "💃 Любовница отправилась в гости к избраннику...",
+        "night_maniac": "🔪 Маньяк спрятался среди кустов...",
+        "night_doctor": "👨🏼‍⚕️ Доктор вышел на ночное дежурство...",
+        "night_lawyer": "👨🏼‍💼 Адвокат выбрал подзащитного...",
+        "night_journalist": "📰 Журналист отправился расследовать...",
+        "night_bodyguard": "🛡 Телохранитель отправился защищать подопечного...",
+        "night_don_check": "🤵🏻 Дон отправился искать Комиссара Каттани...",
+    },
+    "en": {
+        "discussion": "🗣️ DISCUSSION\n\nDiscuss who might be mafia.\n\n⏱️ Time: {seconds} seconds.",
+        "voting": "⚖️ <b>Time to find and punish the guilty.</b>\nVoting lasts {seconds} seconds.\n\n📩 Voting was sent to living players in private messages.",
+        "night_empty": "✨ Nobody died tonight.",
+        "vote_menu": "⚖️ Who do you want to lynch? Choose a player:",
+        "night_mafia": "🤵🏼 Mafia set out to choose their victim...",
+        "night_detective": "🕵🏻 The Commissioner began investigating...",
+        "night_hobo": "🧙🏼‍♂️ The Hobo went searching another house...",
+        "night_hooker": "💃 The Mistress went to visit someone...",
+        "night_maniac": "🔪 The Maniac hid among the bushes...",
+        "night_doctor": "👨🏼‍⚕️ The Doctor went on night duty...",
+        "night_lawyer": "👨🏼‍💼 The Lawyer chose someone to defend...",
+        "night_journalist": "📰 The Journalist went to investigate...",
+        "night_bodyguard": "🛡 The Bodyguard went to protect someone...",
+        "night_don_check": "🤵🏻 The Don went searching for the Commissioner...",
+    },
+}
+
+NIGHT_DM_KK = {
+    "mafia": ("🤵🏼 МАФИЯ", "Келесі құрбанды таңда:"),
+    "doctor": ("👨🏼‍⚕️ ДӘРІГЕР", "Кімді емдейсің?"),
+    "detective": ("🕵🏻 КОМИССАР КАТТАНИ", "Кімді тексересің немесе атасың?"),
+    "don_check": ("🤵🏻 ДОН", "Кім Комиссар Каттани екенін тексер:"),
+    "maniac": ("🔪 МАНЬЯК", "Кімді өлтіресің?"),
+    "hooker": ("💃 КӨҢІЛДЕС", "Кімге қонаққа барасың?"),
+    "lawyer": ("👨🏼‍💼 АДВОКАТ", "Кімді қорғайсың?"),
+    "hobo": ("🧙🏼‍♂️ БОМЖ", "Кімді бақылайсың?"),
+    "journalist": ("📰 ЖУРНАЛИСТ", "Салыстыру үшін бірінші ойыншыны таңда:"),
+    "bodyguard": ("🛡 ОҚҚАҒАР", "Кімді қорғайсың?"),
+}
+NIGHT_DM_EN = {
+    "mafia": ("🤵🏼 MAFIA", "Choose the next victim:"),
+    "doctor": ("👨🏼‍⚕️ DOCTOR", "Whom will you heal?"),
+    "detective": ("🕵🏻 COMMISSIONER", "Whom will you investigate or shoot?"),
+    "don_check": ("🤵🏻 DON", "Check who might be the Commissioner:"),
+    "maniac": ("🔪 MANIAC", "Whom will you kill?"),
+    "hooker": ("💃 MISTRESS", "Whom will you visit?"),
+    "lawyer": ("👨🏼‍💼 LAWYER", "Whom will you defend?"),
+    "hobo": ("🧙🏼‍♂️ HOBO", "Whom will you watch?"),
+    "journalist": ("📰 JOURNALIST", "Choose the first player to compare:"),
+    "bodyguard": ("🛡 BODYGUARD", "Whom will you protect?"),
+}
+
+async def night_dm_prompt(game, action):
+    lang = game_lang(game)
+    if lang == "kk":
+        title, prompt = NIGHT_DM_KK[action]
+    elif lang == "en":
+        title, prompt = NIGHT_DM_EN[action]
+    elif lang == "ru":
+        title, prompt = ACTION_PROMPTS[action]
+    else:
+        title, prompt = NIGHT_DM_EN[action]
+        prompt = await auto_translate(prompt, lang)
+    return title + "\n\n" + prompt
+
+async def game_phrase(game, key, **params):
+    lang = game_lang(game)
+    if lang in GAME_PHRASES:
+        return GAME_PHRASES[lang][key].format(**params)
+    # Translate only a static phrase, never player names or markup.
+    source = GAME_PHRASES["en"][key].format(**params)
+    translated = await auto_translate(source, lang)
+    return translated if "ZX" not in translated else source
+
+async def announce_night_action(chat_id, game, action):
+    if game.get("phase") != "night":
+        return
+    # One public announcement per role/action per night, not per mafia member.
+    announced = game.setdefault("night_announced", set())
+    if action in announced:
+        return
+    announced.add(action)
+    try:
+        await bot.send_message(chat_id, await game_phrase(game, "night_" + action))
+    except Exception as exc:
+        print(f"[NIGHT ANNOUNCEMENT] {action}: {exc!r}")
+
+async def close_vote_reactions(chat_id, game):
+    message_id = game.pop("last_vote_result_id", None)
+    game.pop("vote_reactions", None)
+    if message_id:
+        try:
+            await bot.edit_message_reply_markup(chat_id=chat_id, message_id=message_id, reply_markup=None)
+        except Exception as exc:
+            print(f"[CLOSE REACTIONS] {exc!r}")
 
 # =========================================================
 # START REAL GAME
@@ -3329,11 +3642,13 @@ async def start_real_game(chat_id):
 
     async def send_role(item):
         player_id, player = item
-        player_lang = get_lang(player_id)
+        # The game chat language controls ALL game-specific private prompts.
+        player_lang = game_lang(game)
+        prefix = {"kk": "Сен", "ru": "Ты", "en": "You are"}.get(player_lang, "You are")
         try:
             await bot.send_message(
                 player_id,
-                f"<b>{role_name(player['role'], player_lang)}</b>\n\n"
+                f"<b>{prefix} - {role_name(player['role'], player_lang)}</b>\n\n"
                 f"{role_description(player['role'], player_lang)}",
                 parse_mode="HTML",
             )
@@ -3510,6 +3825,8 @@ async def night_phase(chat_id):
         return
     game = games[chat_id]
     await cancel_timer(game)
+    await close_vote_reactions(chat_id, game)
+    await close_phase_prompts(game)
 
     # Release the previous Hooker block, then immediately close the group chat.
     await clear_expired_hooker_block(chat_id, game)
@@ -3524,6 +3841,7 @@ async def night_phase(chat_id):
     }
     game["detective_modes"] = {}
     game["journalist_first"] = {}
+    game["night_announced"] = set()
 
     # IMPORTANT: mute first so nobody can talk after night begins.
     await apply_night_mutes(chat_id, game)
@@ -3532,16 +3850,37 @@ async def night_phase(chat_id):
     # appear frozen when 20 players must be messaged sequentially.
     start_timer(game, night_timeout(chat_id, current_round))
 
+    # Night banner and living-player roster belong at the START of the night,
+    # not after all DM requests (a fast round could previously skip them).
+    await send_night_banner(chat_id, game)
+    if chat_id not in games or game.get("phase") != "night" or game.get("round_id") != current_round:
+        return
+    await send_alive_roster(chat_id, game, int(game_cfg(game)["timings"].get("night", NIGHT_TIME)))
+
     async def send_action(item):
         action, actor_id = item
+        if chat_id not in games or game.get("phase") != "night" or game.get("round_id") != current_round:
+            return
         title, prompt = ACTION_PROMPTS[action]
         try:
             if action == "detective":
-                await bot.send_message(actor_id, "🕵🏻 КОМИССАР КАТТАНИ\n\nЧто ты сделаешь этой ночью?", reply_markup=detective_mode_keyboard(game))
+                lang = game_lang(game)
+                detective_question = {"kk": "🕵🏻 КОМИССАР КАТТАНИ\n\nБүгін түнде не істейсің?",
+                                      "ru": "🕵🏻 КОМИССАР КАТТАНИ\n\nЧто ты сделаешь этой ночью?",
+                                      "en": "🕵🏻 COMMISSIONER\n\nWhat will you do tonight?"}.get(lang)
+                if detective_question is None:
+                    detective_question = await auto_translate("What will you do tonight?", lang)
+                sent_prompt = await bot.send_message(actor_id, detective_question, reply_markup=detective_mode_keyboard(game))
+                track_phase_prompt(game, sent_prompt, "night")
+                if game.get("phase") != "night" or game.get("round_id") != current_round:
+                    await close_phase_prompts(game, "night")
             else:
                 targets = action_targets(game, action, actor_id)
                 if targets:
-                    await bot.send_message(actor_id, f"{title}\n\n{prompt}", reply_markup=night_keyboard(game, targets, action))
+                    sent_prompt = await bot.send_message(actor_id, await night_dm_prompt(game, action), reply_markup=night_keyboard(game, targets, action))
+                    track_phase_prompt(game, sent_prompt, "night")
+                if game.get("phase") != "night" or game.get("round_id") != current_round:
+                    await close_phase_prompts(game, "night")
                 else:
                     await bot.send_message(actor_id, f"{title}\n\nНет доступных целей.")
                     game["night_actions"][action][actor_id] = None
@@ -3557,10 +3896,6 @@ async def night_phase(chat_id):
     await try_resolve_night(chat_id)
     if chat_id not in games or games[chat_id]["phase"] != "night":
         return
-    # Decorative announcements should not delay delivery of actionable buttons.
-    await send_night_banner(chat_id, game)
-    if chat_id in games and games[chat_id]["phase"] == "night":
-        await send_alive_roster(chat_id, game, int(game_cfg(game)["timings"].get("night", NIGHT_TIME)))
 
 
 @dp.callback_query(lambda c: (c.data and c.data.startswith("detective_mode:")))
@@ -3585,7 +3920,10 @@ async def detective_mode_action(callback: CallbackQuery):
                 game_chat_id, game = cid, current
                 break
     if not game or game.get("phase") != "night" or game.get("round_id") != round_id:
-        await localized_callback_answer(callback, "❌ Это действие уже устарело.", show_alert=True)
+        await reject_expired_choice(callback, game)
+        return
+    if not prompt_is_current(game, callback.message, "night"):
+        await reject_expired_choice(callback, game)
         return
     player = game["players"].get(user_id)
     if not player or not player.get("alive") or player.get("role") != ROLE_DETECTIVE:
@@ -3598,11 +3936,9 @@ async def detective_mode_action(callback: CallbackQuery):
     game["detective_modes"][user_id] = mode
     targets = action_targets(game, "detective", user_id)
     prompt = "Кого проверить?" if mode == "check" else "В кого выстрелить?"
-    await safe_edit_message(
-        callback.message,
-        f"🕵🏻 КОМИССАР КАТТАНИ\n\n{prompt}",
-        night_keyboard(game, targets, "detective"),
-    )
+    new_question = f"🕵🏻 КОМИССАР КАТТАНИ\n\n{prompt}"
+    await safe_edit_message(callback.message, new_question, night_keyboard(game, targets, "detective"))
+    update_phase_prompt_text(game, callback.message, new_question)
     await localized_callback_answer(callback, )
 
 
@@ -3635,12 +3971,15 @@ async def night_action(callback: CallbackQuery):
                     break
 
     if game is None:
-        await localized_callback_answer(callback, "❌ Игра не найдена.", show_alert=True)
+        await reject_expired_choice(callback)
         return
     if game["phase"] != "night" or round_id != game["round_id"]:
-        await localized_callback_answer(callback, "❌ Это действие уже устарело.", show_alert=True)
+        await reject_expired_choice(callback, game)
         return
 
+    if not prompt_is_current(game, callback.message, "night"):
+        await reject_expired_choice(callback, game)
+        return
     player = game["players"].get(user_id)
     if not player or not player["alive"]:
         await localized_callback_answer(callback, "💀 Ты мёртв.", show_alert=True)
@@ -3659,6 +3998,7 @@ async def night_action(callback: CallbackQuery):
             await localized_callback_answer(callback, "❌ Пропуск действия отключён.", show_alert=True)
             return
         game["night_actions"][action][user_id] = None
+        complete_phase_prompt(game, callback.message)
         game.get("journalist_first", {}).pop(user_id, None)
         await safe_edit_message(callback.message, "🚫 Действие пропущено.")
         await localized_callback_answer(callback, "✅ Пропущено.")
@@ -3693,11 +4033,9 @@ async def night_action(callback: CallbackQuery):
                 p for p in action_targets(game, "journalist", user_id)
                 if get_player_id(game, p) != target_id
             ]
-            await safe_edit_message(
-                callback.message,
-                f"📰 Первый игрок: {target['name']}\n\nТеперь выбери второго:",
-                night_keyboard(game, second_targets, "journalist"),
-            )
+            new_question = f"📰 Первый игрок: {target['name']}\n\nТеперь выбери второго:"
+            await safe_edit_message(callback.message, new_question, night_keyboard(game, second_targets, "journalist"))
+            update_phase_prompt_text(game, callback.message, new_question)
             await localized_callback_answer(callback, "✅ Первый выбран.")
             return
         if target_id == first:
@@ -3705,6 +4043,8 @@ async def night_action(callback: CallbackQuery):
             return
         await fast_ack(callback, "✅ Выбор принят")
         game["night_actions"]["journalist"][user_id] = (first, target_id)
+        complete_phase_prompt(game, callback.message)
+        await announce_night_action(game_chat_id, game, "journalist")
         first_name = get_name(game, first)
         await safe_edit_message(callback.message, f"📰 ПАРА ВЫБРАНА\n\n{first_name} ↔ {target['name']}")
         await localized_callback_answer(callback, "✅ Действие принято.")
@@ -3712,7 +4052,12 @@ async def night_action(callback: CallbackQuery):
         return
 
     await fast_ack(callback, "✅ Выбор принят")
+    if user_id in game["night_actions"][action]:
+        await localized_callback_answer(callback, "❌ Действие уже принято.", show_alert=True)
+        return
     game["night_actions"][action][user_id] = target_id
+    complete_phase_prompt(game, callback.message)
+    await announce_night_action(game_chat_id, game, action)
 
     if action == "mafia":
         await safe_edit_message(
@@ -3767,16 +4112,17 @@ async def night_timeout(chat_id, round_id):
     if game["phase"] != "night" or game["round_id"] != round_id:
         return
 
-    for action in NIGHT_ACTION_ORDER:
-        for player_id in expected_actors(game, action):
-            if player_id not in game["night_actions"][action]:
-                try:
-                    await send_localized_message(
-                        player_id,
-                        "⏱️ Время вышло.\n\nТы не успел(а) сделать выбор этой ночью. Действие не сработало."
-                    )
-                except Exception:
-                    pass
+    # Unanswered private prompts are edited in place by resolve_night.
+    # Report missing Don action once, without revealing the Don's identity.
+    don_ids = [pid for pid, p in game["players"].items() if p.get("alive") and p.get("role") == ROLE_DON]
+    if don_ids and all(pid not in game["night_actions"].get("mafia", {}) for pid in don_ids):
+        lang = game_lang(game)
+        text = {"kk": "🚫 🤵🏻 Дон бүгінгі шайқасқа қатысқысы келмеді.",
+                "ru": "🚫 🤵🏻 Дон не хочет участвовать в наших баталиях.",
+                "en": "🚫 🤵🏻 The Don chose not to take part tonight."}.get(lang)
+        if text is None:
+            text = await auto_translate("The Don chose not to take part tonight.", lang)
+        await bot.send_message(chat_id, text)
 
     await resolve_night(chat_id)
 
@@ -3829,6 +4175,7 @@ async def resolve_night(chat_id):
     game["night_resolution_started"] = True
     await cancel_timer(game)
     game["phase"] = "resolving"
+    await close_phase_prompts(game, "night")
     na = game["night_actions"]
 
     # First determine whether a Hooker is herself a direct victim. If she is,
@@ -4084,10 +4431,15 @@ async def resolve_night(chat_id):
                 pass
             if game_cfg(game).get("action_notifications", True):
                 try:
-                    await send_localized_message(
-                        detective_target_id,
-                        "🔎 Кто-то сильно заинтересовался твоей ролью..."
-                    )
+                    lang = game_lang(game)
+                    visit_text = {
+                        "kk": "🕵🏻 Комиссар Каттани сені тексеруге келді...",
+                        "ru": "🕵🏻 Комиссар Каттани заглянул к тебе с проверкой...",
+                        "en": "🕵🏻 Commissioner Cattani came to check your role...",
+                    }.get(lang)
+                    if visit_text is None:
+                        visit_text = await auto_translate("Commissioner Cattani came to check your role...", lang)
+                    await bot.send_message(detective_target_id, visit_text)
                 except Exception:
                     pass
             for sergeant in alive_by_role(game, ROLE_SERGEANT):
@@ -4305,7 +4657,7 @@ async def morning_phase(chat_id):
                 protect_content=game_cfg(game).get("protect_content", False),
             )
     else:
-        await send_localized_message(chat_id, "✨ Бұл түні ешкім өлген жоқ.")
+        await bot.send_message(chat_id, await game_phrase(game, "night_empty"))
 
     reports = game.get("journalist_reports") or []
     if game_cfg(game).get("journalist_article", True):
@@ -4325,15 +4677,16 @@ async def morning_phase(chat_id):
         return
 
     alive_count = len(alive_players(game))
-    await send_localized_message(
-        chat_id,
-        alive_roster_text(game)
-        + "\n\n<b>Олардың кейбіреулері:</b>\n"
-        + role_summary_text(game)
-        + f"\n<b>Барлығы: {alive_count} адам.</b>\n\n"
-        "Түн нәтижесін талқылау, тергеу жұмыстарын жүргізу уақыты келді...",
-        parse_mode="HTML",
-    )
+    lang = game_lang(game)
+    summary_labels = {
+        "kk": ("Олардың кейбіреулері:", "Барлығы: {count} адам.", "Түн нәтижесін талқылау, тергеу жұмыстарын жүргізу уақыты келді..."),
+        "ru": ("Среди них:", "Всего: {count} игроков.", "Пора обсудить итоги ночи и начать расследование..."),
+        "en": ("Among them:", "Total: {count} players.", "Time to discuss the night and investigate..."),
+    }
+    a, b, c = summary_labels.get(lang, summary_labels["en"])
+    roster = (alive_roster_text(game) + f"\n\n<b>{a}</b>\n" + role_summary_text(game)
+              + f"\n<b>{b.format(count=alive_count)}</b>\n\n{c}")
+    await bot.send_message(chat_id, roster, parse_mode="HTML")
 
     await discussion_phase(chat_id)
 
@@ -4353,12 +4706,9 @@ async def discussion_phase(chat_id):
 
     game["phase"] = "discussion"
 
-    await send_localized_message(
-        chat_id,
-        "🗣️ ОБСУЖДЕНИЕ\n\n"
-        "Обсуждайте, кто может быть мафией.\n\n"
-        f"⏱️ Время: {int(game_cfg(game)['timings'].get('day', DISCUSSION_TIME))} секунд."
-    )
+    await bot.send_message(chat_id, await game_phrase(
+        game, "discussion", seconds=int(game_cfg(game)['timings'].get('day', DISCUSSION_TIME))
+    ))
 
     current_round = game["round_id"]
 
@@ -4430,24 +4780,30 @@ async def voting_phase(chat_id):
 
     start_timer(game, voting_timeout(chat_id, current_round))
 
-    await send_localized_message(
-        chat_id,
-        "⚖️ <b>Пришло время найти и наказать виновных.</b>\n"
-        f"Голосование длится {voting_seconds} секунд.\n\n"
-        "📩 Голосование отправлено живым игрокам в личные сообщения.",
-        parse_mode="HTML",
+    voting_builder = InlineKeyboardBuilder()
+    if BOT_USERNAME:
+        label = {"kk": "Дауыс беру", "ru": "Голосовать", "en": "Vote"}.get(game_lang(game), "Vote")
+        voting_builder.button(text=label, url=f"https://t.me/{BOT_USERNAME}")
+    await bot.send_message(
+        chat_id, await game_phrase(game, "voting", seconds=voting_seconds),
+        parse_mode="HTML", reply_markup=voting_builder.as_markup() if BOT_USERNAME else None,
     )
 
     async def send_voting_menu(item):
         voter_id, voter = item
+        if chat_id not in games or game.get("phase") != "voting" or game.get("round_id") != current_round:
+            return
         if not voter.get("alive") or voter_id in game.get("hooked_day", set()):
             return
         try:
-            await bot.send_message(
+            sent_prompt = await bot.send_message(
                 voter_id,
-                "⚖️ Кого ты хочешь линчевать? Выбери игрока:",
+                await game_phrase(game, "vote_menu"),
                 reply_markup=voting_keyboard(game, voter_id=voter_id),
             )
+            track_phase_prompt(game, sent_prompt, "voting")
+            if game.get("phase") != "voting" or game.get("round_id") != current_round:
+                await close_phase_prompts(game, "voting")
         except Exception as exc:
             print(f"[VOTING] Failed to send private vote menu to {voter_id}: {exc}")
     await run_limited(list(game["players"].items()), send_voting_menu)
@@ -4511,17 +4867,20 @@ async def vote_player(callback: CallbackQuery):
                     break
 
     if game is None:
-        await localized_callback_answer(callback, "❌ Игра не найдена.", show_alert=True)
+        await reject_expired_choice(callback)
         return
 
     if game["phase"] != "voting":
-        await localized_callback_answer(callback, "❌ Голосование уже закончилось.", show_alert=True)
+        await reject_expired_choice(callback, game)
         return
 
     if round_id != game["round_id"]:
-        await localized_callback_answer(callback, "❌ Это старое голосование.", show_alert=True)
+        await reject_expired_choice(callback, game)
         return
 
+    if not prompt_is_current(game, callback.message, "voting"):
+        await reject_expired_choice(callback, game)
+        return
     player = game["players"].get(user_id)
     if player and callback.from_user:
         # Restore the authoritative Telegram name on every vote.
@@ -4545,6 +4904,7 @@ async def vote_player(callback: CallbackQuery):
             await localized_callback_answer(callback, "❌ Пропуск голосования отключён.", show_alert=True)
             return
         game["votes"][user_id] = 0
+        complete_phase_prompt(game, callback.message)
         await safe_edit_message(callback.message, "🚫 Ты пропустил голос.")
         await localized_callback_answer(callback, "✅ Ты пропустил голос.")
         await try_resolve_voting(game_chat_id)
@@ -4562,6 +4922,7 @@ async def vote_player(callback: CallbackQuery):
 
     await fast_ack(callback, "Голос принят")
     game["votes"][user_id] = target_id
+    complete_phase_prompt(game, callback.message)
 
     await safe_edit_message(
         callback.message,
@@ -4667,6 +5028,7 @@ async def resolve_voting(chat_id):
 
     await cancel_timer(game)
     game["phase"] = "resolving_vote"
+    await close_phase_prompts(game, "voting")
 
     eligible = [pid for pid in alive_player_ids(game) if pid not in game.get("hooked_day", set())]
     skip_count = sum(1 for pid in eligible if game["votes"].get(pid) == 0)
@@ -4706,10 +5068,9 @@ async def resolve_voting(chat_id):
         return
 
     candidate_id = leaders[0]
-    # No second private confirmation stage. Public 👍/👎 below is feedback only.
-    yes_votes = vote_counts[candidate_id]
-    no_votes = max(0, sum(vote_counts.values()) - yes_votes)
-    await execute_day_candidate(chat_id, candidate_id, yes_votes, no_votes)
+    # Screenshot behaviour: a separate, meaningful 👍/👎 confirmation vote.
+    seconds = int(game_cfg(game)["timings"].get("confirmation", 10) or 10)
+    await start_execution_confirmation(chat_id, candidate_id, seconds)
 
 
 def vote_reaction_keyboard(game):
@@ -4727,11 +5088,19 @@ async def vote_reaction(callback: CallbackQuery):
         _, choice, chat_text = callback.data.split(":")
         chat_id = int(chat_text)
         game = games.get(chat_id)
-        if not game or callback.message.message_id != game.get("last_vote_result_id"):
-            await callback.answer("Голосование завершено")
+        if (not game or game.get("phase") != "resolving_vote"
+                or callback.message.message_id != game.get("last_vote_result_id")):
+            await callback.answer("Голосование завершено", show_alert=True)
+            return
+        uid = callback.from_user.id
+        player = game.get("players", {}).get(uid)
+        if not player or not player.get("alive") or uid in game.get("hooked_day", set()):
+            await callback.answer("Голосовать могут только живые игроки", show_alert=True)
+            return
+        if choice not in ("yes", "no"):
+            await callback.answer("Недоступная реакция", show_alert=True)
             return
         votes = game.setdefault("vote_reactions", {"yes": set(), "no": set()})
-        uid = callback.from_user.id
         votes["yes"].discard(uid)
         votes["no"].discard(uid)
         votes[choice].add(uid)
@@ -4741,16 +5110,13 @@ async def vote_reaction(callback: CallbackQuery):
         print(f"[VOTE REACTION] {exc!r}")
 
 
-def execution_confirmation_keyboard(game, voter_id):
+def execution_confirmation_keyboard(game, voter_id=None):
     builder = InlineKeyboardBuilder()
-    builder.button(
-        text="👍 Казнить",
-        callback_data=f"confirm_exec:yes:{game['round_id']}:{game['chat_id']}"
-    )
-    builder.button(
-        text="👎 Не казнить",
-        callback_data=f"confirm_exec:no:{game['round_id']}:{game['chat_id']}"
-    )
+    votes = game.get("execution_votes", {})
+    yes = sum(1 for choice in votes.values() if choice == "yes")
+    no = sum(1 for choice in votes.values() if choice == "no")
+    builder.button(text=f"👍 {yes}", callback_data=f"confirm_exec:yes:{game['round_id']}:{game['chat_id']}")
+    builder.button(text=f"👎 {no}", callback_data=f"confirm_exec:no:{game['round_id']}:{game['chat_id']}")
     builder.adjust(2)
     return builder.as_markup()
 
@@ -4763,33 +5129,25 @@ async def start_execution_confirmation(chat_id, candidate_id, seconds):
     if not candidate or not candidate.get("alive"):
         await night_phase(chat_id)
         return
-
     game["phase"] = "execution_confirmation"
     game["execution_candidate"] = candidate_id
     game["execution_votes"] = {}
-
-    await send_localized_message(
-        chat_id,
-        f"⚖️ <b>{esc(candidate['name'])}</b> выбран кандидатом на казнь.\n\n"
-        f"Живые игроки решают: 👍 казнить или 👎 оставить в живых.\n"
-        f"⏱️ {seconds} секунд.",
-        parse_mode="HTML",
+    game["execution_resolution_started"] = False
+    lang = game_lang(game)
+    target = mention(candidate_id, stable_player_label(game, candidate_id))
+    if lang == "kk":
+        question = f"{target} ойыншысын дарға асуға келісесіз бе?"
+    elif lang == "ru":
+        question = f"Вы точно хотите линчевать {target}?"
+    elif lang == "en":
+        question = f"Do you really want to execute {target}?"
+    else:
+        question = f"Do you really want to execute {target}?"
+    sent = await bot.send_message(
+        chat_id, question, parse_mode="HTML", reply_markup=execution_confirmation_keyboard(game),
     )
-
-    for voter_id in alive_player_ids(game):
-        if voter_id in game.get("hooked_day", set()):
-            continue
-        try:
-            await send_localized_message(
-                voter_id,
-                f"⚖️ Казнить <b>{esc(candidate['name'])}</b>?\n\n"
-                "До завершения голосования решение можно изменить.",
-                reply_markup=execution_confirmation_keyboard(game, voter_id),
-                parse_mode="HTML",
-            )
-        except Exception as exc:
-            print(f"[EXECUTION CONFIRM] Failed to send menu to {voter_id}: {exc}")
-
+    game["execution_message_id"] = sent.message_id
+    game["execution_question"] = question
     start_timer(game, execution_confirmation_timeout(chat_id, game["round_id"]))
 
 
@@ -4797,39 +5155,37 @@ async def start_execution_confirmation(chat_id, candidate_id, seconds):
 async def execution_confirmation_vote(callback: CallbackQuery):
     parts = callback.data.split(":")
     if len(parts) != 4:
-        await localized_callback_answer(callback, "❌ Ошибка голосования.", show_alert=True)
+        await callback.answer("Некорректное голосование", show_alert=True)
         return
     _, choice, round_text, chat_text = parts
     try:
-        round_id = int(round_text)
-        chat_id = int(chat_text)
+        round_id, chat_id = int(round_text), int(chat_text)
     except ValueError:
-        await localized_callback_answer(callback, "❌ Ошибка голосования.", show_alert=True)
+        await callback.answer("Некорректное голосование", show_alert=True)
         return
-
     game = games.get(chat_id)
-    user_id = callback.from_user.id
-    if not game or game.get("phase") != "execution_confirmation" or game.get("round_id") != round_id:
-        await localized_callback_answer(callback, "❌ Это голосование уже закрыто.", show_alert=True)
+    if (not game or game.get("phase") != "execution_confirmation"
+            or game.get("round_id") != round_id
+            or game.get("execution_resolution_started")
+            or not callback.message or callback.message.message_id != game.get("execution_message_id")):
+        lang = game_lang(game) if game else get_lang(callback.from_user.id)
+        await callback.answer({"kk": "⏱ Дауыс беру аяқталды", "ru": "⏱ Голосование завершено", "en": "⏱ Voting is over"}.get(lang, "⏱ Voting closed"))
         return
-    player = game["players"].get(user_id)
-    if not player or not player.get("alive") or user_id in game.get("hooked_day", set()):
-        await localized_callback_answer(callback, "❌ Ты не можешь голосовать сейчас.", show_alert=True)
+    uid = callback.from_user.id
+    player = game["players"].get(uid)
+    if not player or not player.get("alive") or uid in game.get("hooked_day", set()):
+        await callback.answer("Голосуют только живые игроки", show_alert=True)
         return
     if choice not in ("yes", "no"):
-        await localized_callback_answer(callback, "❌ Ошибка выбора.", show_alert=True)
+        await callback.answer("Недопустимый выбор", show_alert=True)
         return
-
-    # TrueMafia final vote allows the player to change the decision until it closes.
-    game["execution_votes"][user_id] = choice
-    label = "👍 Казнить" if choice == "yes" else "👎 Не казнить"
-    await safe_edit_message(
-        callback.message,
-        f"✅ Решение принято: {label}.\n\nТы можешь изменить его до завершения голосования.",
-        execution_confirmation_keyboard(game, user_id),
-    )
-    await localized_callback_answer(callback, "✅ Решение принято.")
-
+    # Only one choice per player, can change until the confirmation ends.
+    game["execution_votes"][uid] = choice
+    await callback.answer({"kk": "Дауыс қабылданды", "ru": "Голос учтён", "en": "Vote counted"}.get(game_lang(game), "Vote counted"))
+    try:
+        await callback.message.edit_reply_markup(reply_markup=execution_confirmation_keyboard(game))
+    except Exception:
+        pass
     eligible = [pid for pid in alive_player_ids(game) if pid not in game.get("hooked_day", set())]
     if all(pid in game["execution_votes"] for pid in eligible):
         await resolve_execution_confirmation(chat_id)
@@ -4855,9 +5211,26 @@ async def resolve_execution_confirmation(chat_id):
     if chat_id not in games:
         return
     game = games[chat_id]
-    if game.get("phase") != "execution_confirmation":
+    if game.get("phase") != "execution_confirmation" or game.get("execution_resolution_started"):
         return
+    game["execution_resolution_started"] = True
     await cancel_timer(game)
+    mid = game.pop("execution_message_id", None)
+    if mid:
+        try:
+            question = game.get("execution_question", "⚖️")
+            closed = {"kk": "⏱ Дауыс беру аяқталды.",
+                      "ru": "⏱ Голосование завершено.",
+                      "en": "⏱ Voting has ended."}.get(game_lang(game), "⏱ Voting has ended.")
+            await bot.edit_message_text(
+                f"{question}\n\n{closed}",
+                chat_id=chat_id, message_id=mid, parse_mode="HTML", reply_markup=None,
+            )
+        except Exception:
+            try:
+                await bot.edit_message_reply_markup(chat_id=chat_id, message_id=mid, reply_markup=None)
+            except Exception:
+                pass
 
     candidate_id = game.get("execution_candidate")
     votes = game.get("execution_votes", {})
@@ -4867,11 +5240,9 @@ async def resolve_execution_confirmation(chat_id):
     if yes_votes <= no_votes:
         game["phase"] = "resolving_vote"
         game["execution_candidate"] = None
-        await send_localized_message(
-            chat_id,
-            f"⚖️ Голосование за казнь завершено: {yes_votes} 👍 | {no_votes} 👎\n\n"
-            "❌ Казнь отменена."
-        )
+        lang = game_lang(game)
+        suffix = {"kk": "❌ Дарға асу тоқтатылды.", "ru": "❌ Казнь отменена.", "en": "❌ Execution cancelled."}.get(lang, "❌ Execution cancelled.")
+        await bot.send_message(chat_id, f"⚖️ {yes_votes} 👍 | {no_votes} 👎\n\n{suffix}")
         await asyncio.sleep(2)
         await night_phase(chat_id)
         return
@@ -4894,22 +5265,47 @@ async def execute_day_candidate(chat_id, eliminated_id, yes_votes, no_votes):
     if game_cfg(game).get("mute_dead", True):
         await set_member_muted(chat_id, eliminated_id, True)
 
-    text = (
-        f"🤵🏻 <b>{esc(BOT_DISPLAY_NAME)}:</b>\n"
-        "<b>Результат дневного голосования:</b>\n"
-        f"{yes_votes} 👍  |  {no_votes} 👎\n\n"
-        f"<b>{esc(eliminated['name'])}</b> казнён(а)."
-    )
+    lang = game_lang(game)
+    voter_name = mention(eliminated_id, stable_player_label(game, eliminated_id))
+    if lang == "kk":
+        text = (f"🤵🏻 <b>{esc(BOT_DISPLAY_NAME)}:</b>\n"
+                f"<b>Күндізгі дауыс беру нәтижесі:</b>\n"
+                f"{yes_votes} 👍 | {no_votes} 👎\n\n{voter_name} дарға асылды.")
+    elif lang == "ru":
+        text = (f"🤵🏻 <b>{esc(BOT_DISPLAY_NAME)}:</b>\n"
+                f"<b>Результат дневного голосования:</b>\n"
+                f"{yes_votes} 👍 | {no_votes} 👎\n\n{voter_name} казнён(а).")
+    else:
+        text = (f"🤵🏻 <b>{esc(BOT_DISPLAY_NAME)}:</b>\n"
+                f"<b>Day voting results:</b>\n"
+                f"{yes_votes} 👍 | {no_votes} 👎\n\n{voter_name} was executed.")
     if game_cfg(game).get("show_roles", True):
-        text += (
-            f"\n\n{esc(eliminated['name'])} — "
-            f"{ROLE_NAMES_KK.get(eliminated['role'], ROLE_NAMES.get(eliminated['role'], eliminated['role']))}"
-        )
-    result_msg = await send_localized_message(chat_id, text, parse_mode="HTML", reply_markup=vote_reaction_keyboard(game))
-    game["last_vote_result_id"] = result_msg.message_id
+        text += f"\n\n{voter_name} — {esc(role_name(eliminated['role'], lang))}"
+    if lang not in ("kk", "ru", "en"):
+        # For other languages translate the fixed English wording only;
+        # preserve Telegram anchors and role labels.
+        text = await localize_game_text(game, text)
+    await bot.send_message(chat_id, text, parse_mode="HTML")
+    game["last_vote_result_id"] = None
     game["vote_reactions"] = {"yes": set(), "no": set()}
 
     # Suicide has a personal win, but TrueMafia continues the match for everyone else.
+    # A lynched player may subscribe to the next round, but cannot act anymore.
+    try:
+        user_lang = get_lang(eliminated_id)
+        death_note = {
+            "kk": "💀 Сені күндізгі дауыс беруде дарға асты.\nКелесі ойын басталғанда хабарлайын ба?",
+            "ru": "💀 Тебя линчевали на дневном собрании.\nОповестить о начале новой игры?",
+            "en": "💀 You were executed in the daytime vote.\nNotify you about the next game?",
+        }.get(user_lang, "💀 You were executed. Notify you about the next game?")
+        b = InlineKeyboardBuilder()
+        b.button(text={"kk": "🔔 Хабарлау", "ru": "🔔 Оповестить", "en": "🔔 Notify"}.get(user_lang, "🔔 Notify"), callback_data=f"next_alert:on:{chat_id}")
+        b.button(text={"kk": "❌ Болдырмау", "ru": "❌ Отмена", "en": "❌ Cancel"}.get(user_lang, "❌ Cancel"), callback_data=f"next_alert:off:{chat_id}")
+        b.adjust(2)
+        await bot.send_message(eliminated_id, death_note, reply_markup=b.as_markup())
+    except Exception as exc:
+        print(f"[LYNCHED DM] user={eliminated_id}: {exc!r}")
+
     if eliminated["role"] == ROLE_SUICIDE:
         game.setdefault("personal_winners", set()).add(eliminated_id)
         try:
@@ -4959,11 +5355,12 @@ async def start_kamikaze_choice(chat_id, kamikaze_id):
         await finish_kamikaze_choice(chat_id, None)
         return
     try:
-        await send_localized_message(
+        sent_prompt = await send_localized_message(
             kamikaze_id,
             "💣 ТЕБЯ ПОВЕСИЛИ\n\nВыбери одного живого игрока, которого заберёшь с собой:",
             reply_markup=kamikaze_keyboard(game, kamikaze_id),
         )
+        track_phase_prompt(game, sent_prompt, "kamikaze")
         await send_localized_message(chat_id, "💣 Камикадзе выбирает, кого забрать с собой...")
         start_timer(game, kamikaze_timeout(chat_id, game["round_id"]))
     except Exception:
@@ -4990,13 +5387,17 @@ async def kamikaze_choice(callback: CallbackQuery):
                 game_chat_id, game = cid, current
                 break
     if not game or game.get("phase") != "kamikaze" or game.get("round_id") != round_id:
-        await localized_callback_answer(callback, "❌ Выбор уже закрыт.", show_alert=True)
+        await reject_expired_choice(callback, game)
+        return
+    if not prompt_is_current(game, callback.message, "kamikaze"):
+        await reject_expired_choice(callback, game)
         return
     target = game["players"].get(target_id)
     if not target or not target.get("alive"):
         await localized_callback_answer(callback, "❌ Этот игрок уже недоступен.", show_alert=True)
         return
     await localized_callback_answer(callback, "💣 Выбор принят.")
+    complete_phase_prompt(game, callback.message)
     await safe_edit_message(callback.message, f"💣 Ты забираешь с собой: {target['name']}")
     await finish_kamikaze_choice(game_chat_id, target_id)
 
@@ -5019,6 +5420,7 @@ async def finish_kamikaze_choice(chat_id, victim_id):
         return
     game = games[chat_id]
     await cancel_timer(game)
+    await close_phase_prompts(game, "kamikaze")
     kamikaze_id = game.get("pending_kamikaze")
     kamikaze = game["players"].get(kamikaze_id) if kamikaze_id else None
     victim = game["players"].get(victim_id) if victim_id else None
@@ -5127,7 +5529,15 @@ async def game_over(chat_id, title, description, winner_side=None):
 
     game = games[chat_id]
     await cancel_timer(game)
+    await close_vote_reactions(chat_id, game)
+    mid = game.pop("execution_message_id", None)
+    if mid:
+        try:
+            await bot.edit_message_reply_markup(chat_id=chat_id, message_id=mid, reply_markup=None)
+        except Exception:
+            pass
     game["phase"] = "finished"
+    await close_phase_prompts(game)
 
     winners = []
     others = []
@@ -5137,8 +5547,8 @@ async def game_over(chat_id, title, description, winner_side=None):
         if not role:
             continue
         line = (
-            f"{mention(player_id, player['name'])} - "
-            f"{ROLE_NAMES_KK.get(role, ROLE_NAMES.get(role, role))}"
+            f"{mention(player_id, stable_player_label(game, player_id))} - "
+            f"{esc(role_name(role, game_lang(game)))}"
         )
         player_won = bool((winner_side and is_winning_role(role, winner_side)) or player_id in game.get("personal_winners", set()))
         if player_won:
@@ -5152,24 +5562,25 @@ async def game_over(chat_id, title, description, winner_side=None):
         else:
             profile["money"] += 10
 
+    lang = game_lang(game)
+    headings = {
+        "kk": ("Ойын аяқталды!", "Жеңімпаздар:", "Қалған ойыншылар:", "Ойын уақыты:", "мин.", "сек."),
+        "ru": ("Игра окончена!", "Победители:", "Остальные участники:", "Игра длилась:", "мин.", "сек."),
+        "en": ("Game over!", "Winners:", "Other players:", "Game duration:", "min.", "sec."),
+    }
+    title_text, winners_heading, others_heading, duration_heading, min_label, sec_label = headings.get(lang, headings["en"])
     side_text = {
-        "mafia": "Мафия жеңді",
-        "town": "Тыныш тұрғындар жеңді",
-        "maniac": "Маньяк жеңді",
-        "suicide": "Суицид жеңді",
-    }.get(winner_side, description)
-
-    text = f"<b>Ойын аяқталды!</b>\n{side_text}\n\n"
-    text += "<b>Жеңімпаздар:</b>\n"
-    text += ("\n".join(winners) if winners else "—")
-    text += "\n\n<b>Қалған ойыншылар:</b>\n"
-    text += ("\n".join(others) if others else "—")
-
+        "kk": {"mafia": "Мафия жеңді", "town": "Бейбіт тұрғындар жеңді", "maniac": "Маньяк жеңді", "suicide": "Суицид жеңді"},
+        "ru": {"mafia": "Победила мафия", "town": "Победили мирные жители", "maniac": "Победил маньяк", "suicide": "Победил самоубийца"},
+        "en": {"mafia": "Mafia won", "town": "Town won", "maniac": "Maniac won", "suicide": "Suicide won"},
+    }.get(lang, {"mafia": "Mafia won", "town": "Town won", "maniac": "Maniac won", "suicide": "Suicide won"}).get(winner_side, description)
+    text = f"<b>{title_text}</b>\n{side_text}\n\n"
+    text += f"<b>{winners_heading}</b>\n" + ("\n".join(winners) if winners else "—")
+    text += f"\n\n<b>{others_heading}</b>\n" + ("\n".join(others) if others else "—")
     started_at = game.get("started_at")
     if started_at:
-        elapsed = max(0, int(time.time() - started_at))
-        minutes, seconds = divmod(elapsed, 60)
-        text += f"\n\n<b>Ойын уақыты:</b> {minutes} минут. {seconds} секунд"
+        minutes, seconds = divmod(max(0, int(time.time() - started_at)), 60)
+        text += f"\n\n<b>{duration_heading}</b> {minutes} {min_label} {seconds} {sec_label}"
 
     # Weekly statistics are stored before the in-memory game is deleted.
     try:
@@ -5178,7 +5589,33 @@ async def game_over(chat_id, title, description, winner_side=None):
         print(f"GAME RESULT SAVE ERROR: {e}")
 
     await save_users()
-    await send_localized_message(chat_id, text, parse_mode="HTML")
+    async def send_private_game_result(item):
+        player_id, player = item
+        role = player.get("role")
+        if not role:
+            return
+        won = bool((winner_side and is_winning_role(role, winner_side)) or player_id in game.get("personal_winners", set()))
+        reward = 50 if won else 10
+        lang = get_lang(player_id)
+        role_label = role_name(role, lang)
+        header = {
+            "kk": "🎭 Ойын аяқталды", "ru": "🎭 Игра завершена", "en": "🎭 Game finished",
+        }.get(lang, "🎭 Game finished")
+        reward_line = {
+            "kk": f"{role_label} рөлі үшін 💵 {reward} берілді!",
+            "ru": f"За игру в роли {role_label} начислено 💵 {reward}!",
+            "en": f"You earned 💵 {reward} playing {role_label}!",
+        }.get(lang, f"You earned 💵 {reward}!")
+        text = f"{header}\n{reward_line}\n\n{profile_text(player_id)}"
+        try:
+            await bot.send_message(player_id, text, parse_mode="HTML",
+                                   reply_markup=finished_game_keyboard(chat_id, player_id))
+        except Exception as exc:
+            print(f"[GAME OVER DM] user={player_id}: {exc!r}")
+    await run_limited(list(game["players"].items()), send_private_game_result)
+    # Never translate nicknames/HTML mentions; other locales retain English
+    # fallback until a reviewed translation pack exists.
+    await bot.send_message(chat_id, text, parse_mode="HTML")
     await run_limited(list(game["players"]), lambda pid: set_member_muted(chat_id, pid, False))
     del games[chat_id]
 
@@ -5237,6 +5674,13 @@ async def stop_game_command(message: Message):
         await localized_message_answer(message, "❌ Остановить игру может создатель или администратор.")
         return
     await cancel_timer(game)
+    await close_vote_reactions(message.chat.id, game)
+    confirmation_id = game.pop("execution_message_id", None)
+    if confirmation_id:
+        try:
+            await bot.edit_message_reply_markup(chat_id=message.chat.id, message_id=confirmation_id, reply_markup=None)
+        except Exception:
+            pass
     if game.get("started"):
         await run_limited(list(game["players"]), lambda pid: set_member_muted(message.chat.id, pid, False))
     else:
@@ -5417,6 +5861,28 @@ async def help_command(message: Message):
         )
 
 
+# Administrators may broadcast a message by starting it with !.
+# Telegram's actual member status is authoritative; saved owner_id is not.
+async def publish_admin_bang(message):
+    if not message.from_user or not message.text or not message.text.startswith("!"):
+        return False
+    if not await is_group_admin(message.chat.id, message.from_user.id):
+        return False
+    body = message.text[1:].strip()
+    if not body:
+        return False
+    try:
+        await message.delete()
+    except Exception as exc:
+        print(f"[ADMIN BANG DELETE] {exc!r}")
+    # Copy only the author's words, never treat them as a bot command or HTML.
+    try:
+        await bot.send_message(message.chat.id, body[:4000])
+    except Exception as exc:
+        print(f"[ADMIN BANG SEND] {exc!r}")
+    return True
+
+
 # =========================================================
 # ABSOLUTE NIGHT SILENCE MIDDLEWARE
 # =========================================================
@@ -5431,6 +5897,11 @@ class NightSilenceMiddleware(BaseMiddleware):
     async def __call__(self, handler, event, data):
         if isinstance(event, Message) and event.chat.type in ("group", "supergroup"):
             game = games.get(event.chat.id)
+
+            # A real group admin can speak during ANY phase with !text.
+            # Republish without the prefix, just like the screenshot.
+            if game and game.get("started") and await publish_admin_bang(event):
+                return None
 
             if game and game.get("started") and game.get("phase") == "night":
                 # Delete ANY user message: text, /commands, stickers, GIFs,
@@ -5528,6 +5999,48 @@ async def game_media_guard(message: Message):
             pass
         if should_silence_sender(game, message.from_user.id):
             await set_member_muted(message.chat.id, message.from_user.id, True)
+
+
+@dp.message(F.chat.type == "private", F.text)
+async def relay_dead_player_message(message: Message):
+    """A dead participant can send a last-word message to their game group.
+
+    Only private non-command text from a deceased participant is relayed.
+    This never runs for living players, group chat, or after game end.
+    """
+    if not message.from_user or not message.text or message.text.startswith("/"):
+        return
+    uid = message.from_user.id
+    eligible = [g for g in games.values()
+                if g.get("started") and g.get("phase") not in ("lobby", "finished")
+                and uid in g.get("players", {})
+                and not g["players"][uid].get("alive")
+                and not g["players"][uid].get("left", False)]
+    if not eligible:
+        return
+    # One message may be relevant to multiple groups: never guess a destination.
+    if len(eligible) > 1:
+        await message.answer("💀 Ты участвуешь в нескольких играх. Уточни чат через /status.")
+        return
+    game = eligible[0]
+    group_id = game["chat_id"]
+    # Display the Telegram nickname without machine translating it.
+    name = stable_player_label(game, uid)
+    content = message.text[:3000]
+    lang = game_lang(game)
+    prefix = {"kk": "💀 Марқұмнан хабарлама", "ru": "💀 Сообщение погибшего", "en": "💀 Message from a deceased player"}.get(lang, "💀 Message from a deceased player")
+    if lang not in ("kk", "ru", "en"):
+        prefix = await auto_translate(prefix, lang)
+    try:
+        await bot.send_message(group_id,
+            f"<b>{esc(prefix)}</b>\n{mention(uid, name)}: {esc(content)}",
+            parse_mode="HTML")
+    except Exception as exc:
+        print(f"[DEAD RELAY] {exc!r}")
+        await message.answer("❌ Не удалось передать сообщение в группу.")
+        return
+    confirmation = {"kk": "✅ Хабарлама топқа жіберілді.", "ru": "✅ Сообщение отправлено в группу.", "en": "✅ Message sent to the group."}.get(lang, "✅ Message sent to the group.")
+    await message.answer(confirmation)
 
 
 @dp.message(F.text)
