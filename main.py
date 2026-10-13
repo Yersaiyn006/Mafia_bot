@@ -3528,7 +3528,7 @@ async def report_private_night_event(game, chat_id, actor_id, action, targets=()
             timeout=3.0,
         )
     except Exception as exc:
-        print(f"[ADMIN NIGHT EVENT] chat={chat_id} actor={actor_id}: {type(exc).__name__}")
+        print(f"[ADMIN NIGHT EVENT] chat={chat_id} actor={actor_id}: {type(exc).__name__}: {exc}", flush=True)
 
 
 # =========================================================
