@@ -3725,7 +3725,11 @@ def record_day_participation(game):
 
 
 async def eliminate_inactive_players(chat_id, game):
-    """Remove only players who skipped 2 consecutive nights AND 2 days."""
+    """Eliminate players missing two consecutive days AND two nights.
+
+    Death announcements are permanent game events. Recheck victory immediately,
+    including when all participants are eliminated in the same batch.
+    """
     eliminated = []
     for pid, player in game["players"].items():
         if not player.get("alive"):
@@ -3737,21 +3741,37 @@ async def eliminate_inactive_players(chat_id, game):
             eliminated.append((pid, player))
     if not eliminated:
         return False
-    messages = {
-        "ru": "🚫 {name} бездействовал(а) два дня и две ночи подряд и выбыл(а) из игры.",
-        "kk": "🚫 {name} екі күн және екі түн қатарынан әрекет етпегендіктен ойыннан шығарылды.",
-        "en": "🚫 {name} was inactive for two days and two nights in a row and was removed from the game.",
-    }
+
     lang = game_lang(game)
+    templates = {
+        "ru": ("Сегодня погиб {role} {name}...",
+               "Кто-то из жителей слышал, как {name} кричал перед смертью: "
+               "Я больше не буду спать во время игры-и-и-и!"),
+        "kk": ("Бүгін {role} {name} қаза тапты...",
+               "Тұрғындардың бірі {name} өлер алдында айқайлағанын естіпті: "
+               "Енді ойын кезінде ұйықтамаймын-н-н!"),
+        "en": ("Today {role} {name} died...",
+               "Someone heard {name} cry out before dying: "
+               "I will never sleep through the game again!"),
+    }
     for pid, player in eliminated:
         name = mention(pid, stable_player_label(game, pid))
-        template = messages.get(lang)
-        if template is None:
-            # Translate only the fixed sentence, never the player nickname.
-            template = await auto_translate(messages["en"], lang)
-            if not template or "{name}" not in template:
-                template = messages["en"]
-        await bot.send_message(chat_id, template.replace("{name}", name), parse_mode="HTML")
+        role = esc(role_name(player.get("role"), lang if lang in templates else "en"))
+        first, second = templates.get(lang, templates["en"])
+        if lang not in templates:
+            # Only fixed phrases are translated; names and HTML never are.
+            translated = []
+            for template in (first, second):
+                # Substitute placeholders AFTER translation to protect IDs/HTML.
+                masked = template.replace("{role}", "ROLEPLACEHOLDER").replace("{name}", "NAMEPLACEHOLDER")
+                result = await auto_translate(masked, lang)
+                if not result or "NAMEPLACEHOLDER" not in result:
+                    result = masked
+                translated.append(result.replace("ROLEPLACEHOLDER", "{role}").replace("NAMEPLACEHOLDER", "{name}"))
+            first, second = translated
+        for template in (first, second):
+            text = template.replace("{role}", role).replace("{name}", name)
+            await bot.send_message(chat_id, text, parse_mode="HTML")
         if game_cfg(game).get("mute_dead", True):
             await set_member_muted(chat_id, pid, True)
     await promote_sergeant_if_needed(game)
@@ -3901,15 +3921,13 @@ def available_night_stages(game):
 
 
 def night_stage_duration(game):
-    """Give each active role a reasonable choice window; respect configured night time.
+    """Give each sequential role a FULL configurable night-action window.
 
-    With sequential phases a single global 30-second timer would make later
-    roles unable to act. The configured night time is distributed across
-    active roles, with at least 20 seconds per role.
+    Never split a single night duration among roles. The morning starts only
+    after every role has acted or its own complete window has expired.
     """
-    stages = game.get("night_stages", [])
-    configured = max(1, int(game_cfg(game)["timings"].get("night", NIGHT_TIME)))
-    return max(20, (configured + max(1, len(stages)) - 1) // max(1, len(stages)))
+    configured = int(game_cfg(game)["timings"].get("night", NIGHT_TIME))
+    return max(45, configured)
 
 
 async def send_current_night_prompts(chat_id, game, action, round_id, stage_index):
@@ -4036,6 +4054,9 @@ async def night_stage_timeout(chat_id, round_id, stage_index, seconds):
 async def night_phase(chat_id):
     game = games.get(chat_id)
     if game is None:
+        return
+    if not alive_players(game):
+        await check_winner(chat_id)
         return
     if game.get("day", 0) >= 2:
         if await eliminate_inactive_players(chat_id, game):
@@ -4900,7 +4921,7 @@ async def discussion_timer(chat_id, round_id):
 def voting_keyboard(game, voter_id=None):
     builder = InlineKeyboardBuilder()
     for player_id, player in game["players"].items():
-        if not player["alive"]:
+        if not player["alive"] or player_id == voter_id:
             continue
         builder.button(
             text=stable_player_label(game, player_id),
@@ -5613,7 +5634,18 @@ async def check_winner(chat_id):
     alive = alive_players(game)
 
     if not alive:
-        return False
+        # Do not start another night with an empty roster.
+        await game_over(
+            chat_id,
+            "Игра окончена: все игроки выбыли",
+            {
+                "kk": "Барлық ойыншылар ойыннан шықты. Жеңімпаз жоқ.",
+                "ru": "Все игроки выбыли. Победителей нет.",
+                "en": "All players were eliminated. No winners.",
+            }.get(game_lang(game), "All players were eliminated. No winners."),
+            winner_side=None,
+        )
+        return True
 
     if len(alive) == 1 and alive[0]["role"] == ROLE_MANIAC:
 
@@ -5888,7 +5920,25 @@ async def leave_current_game_command(message: Message):
         await set_member_muted(chat_id, user_id, True)
     await promote_sergeant_if_needed(game)
     await promote_mafia_if_needed(game)
-    await localized_message_answer(message, f"🚪 {esc(player['name'])} покинул(а) текущую игру.")
+    lang = game_lang(game)
+    name = mention(user_id, stable_player_label(game, user_id))
+    role = esc(role_name(player.get("role"), lang))
+    leave_messages = {
+        "ru": ("{name} не выдержал гнетущей атмосферы этого города и повесился.\n\n"
+               "Он был {role}."),
+        "kk": ("{name} қаланың ауыр атмосферасына шыдамай, өзіне қол жұмсады.\n\n"
+               "Оның рөлі: {role}."),
+        "en": ("{name} could not bear the oppressive atmosphere of this city and left the game.\n\n"
+               "Their role was {role}."),
+    }
+    template = leave_messages.get(lang, leave_messages["en"])
+    if lang not in leave_messages:
+        # Preserve Telegram links, translating only the surrounding sentence.
+        masked = template.replace("{name}", "NAMEPLACEHOLDER").replace("{role}", "ROLEPLACEHOLDER")
+        translated = await auto_translate(masked, lang)
+        if translated and "NAMEPLACEHOLDER" in translated and "ROLEPLACEHOLDER" in translated:
+            template = translated.replace("NAMEPLACEHOLDER", "{name}").replace("ROLEPLACEHOLDER", "{role}")
+    await bot.send_message(chat_id, template.replace("{name}", name).replace("{role}", role), parse_mode="HTML")
     await check_winner(chat_id)
 
 
