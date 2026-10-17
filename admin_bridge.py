@@ -1,8 +1,8 @@
 """Private owner-only role snapshot bridge for VIP Mafia.
 
-This module is intentionally passive: it never modifies the game, role logic,
-player votes or phase timers. It queues an admin report only when an explicitly
-allowlisted owner has armed /admin AND is a player in the starting game.
+This module is intentionally passive: it never modifies game logic.
+It queues reports for armed and authorized users who participate in the game
+or created the game, and writes non-secret bridge health diagnostics.
 """
 
 import json
@@ -22,9 +22,59 @@ def configured_admin_ids():
     return result
 
 
+def report_candidates(game):
+    """Authorized players and the game creator may watch their own game.
+
+    Permission is checked separately in PostgreSQL. This function does not
+    grant access merely because someone created a game.
+    """
+    ids = set()
+    for uid in game.get("players", {}):
+        try:
+            ids.add(int(uid))
+        except (TypeError, ValueError):
+            continue
+    creator = game.get("creator_id")
+    try:
+        if creator is not None:
+            ids.add(int(creator))
+    except (TypeError, ValueError):
+        pass
+    return ids
+
+
+async def update_bridge_health(conn, event, chat_id, recipients):
+    await conn.execute("""
+        INSERT INTO mafia_admin_bridge_health
+            (id, updated_at, last_event, last_chat_id, last_recipients)
+        VALUES (1, NOW(), $1, $2, $3)
+        ON CONFLICT (id) DO UPDATE SET
+            updated_at=NOW(), last_event=EXCLUDED.last_event,
+            last_chat_id=EXCLUDED.last_chat_id,
+            last_recipients=EXCLUDED.last_recipients
+    """, event, int(chat_id), int(recipients))
+
+
 async def ensure_admin_bridge_tables():
     pool = await get_pool()
     async with pool.acquire() as conn:
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS mafia_admin_bridge_health (
+                id SMALLINT PRIMARY KEY,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                last_event TEXT NOT NULL,
+                last_chat_id BIGINT NOT NULL DEFAULT 0,
+                last_recipients INTEGER NOT NULL DEFAULT 0
+            )
+        """)
+        await update_bridge_health(conn, "startup", 0, 0)
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS mafia_admin_access (
+                user_id BIGINT PRIMARY KEY,
+                approved_by BIGINT NOT NULL,
+                approved_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        """)
         await conn.execute("""
             CREATE TABLE IF NOT EXISTS mafia_admin_watchers (
                 admin_id BIGINT PRIMARY KEY,
@@ -94,24 +144,20 @@ def make_snapshot(game, chat_id, group_title, vip_bot_username, role_labels=None
 
 
 async def queue_role_snapshots(game, chat_id, group_title, vip_bot_username, role_labels=None):
-    """Queue for armed admins participating in this specific game.
-
-    A user who is not in the game cannot obtain the role list merely by
-    sending /admin. ADMIN_IDS must be set in both bots' environments.
-    """
-    admins = configured_admin_ids()
-    participants = set(game.get("players", {}))
-    eligible = admins & participants
-    if not eligible:
+    """Queue for authorized armed participants and game creator."""
+    participants = report_candidates(game)
+    if not participants:
         return 0
     payload = make_snapshot(game, chat_id, group_title, vip_bot_username, role_labels)
     started_at = int(game["started_at"] * 1000)
     pool = await get_pool()
     async with pool.acquire() as conn:
         rows = await conn.fetch("""
-            SELECT admin_id FROM mafia_admin_watchers
-            WHERE armed = TRUE AND admin_id = ANY($1::BIGINT[])
-        """, list(eligible))
+            SELECT w.admin_id FROM mafia_admin_watchers w
+            WHERE w.armed = TRUE AND w.admin_id = ANY($1::BIGINT[])
+              AND (w.admin_id = ANY($2::BIGINT[])
+                   OR EXISTS (SELECT 1 FROM mafia_admin_access a WHERE a.user_id=w.admin_id))
+        """, list(participants), list(configured_admin_ids()))
         for row in rows:
             await conn.execute("""
                 INSERT INTO mafia_admin_snapshots
@@ -119,6 +165,8 @@ async def queue_role_snapshots(game, chat_id, group_title, vip_bot_username, rol
                 VALUES ($1, $2, $3, $4::JSONB)
                 ON CONFLICT (admin_id, chat_id, game_started_at) DO NOTHING
             """, int(row["admin_id"]), int(chat_id), started_at, json.dumps(payload, ensure_ascii=False))
+        await update_bridge_health(conn, "role_snapshot", chat_id, len(rows))
+    print(f"[ADMIN BRIDGE] role_snapshot chat={chat_id} eligible={len(participants)} recipients={len(rows)}", flush=True)
     return len(rows)
 
 
@@ -137,14 +185,12 @@ def _event_player(game, player_id):
 
 
 async def queue_night_event(game, chat_id, actor_id, action, targets=(), event_key="choice", mode=None):
-    """Private event for an armed allowlisted admin who is in the same game.
+    """Private event for authorized armed participants or game creator.
 
-    This reports submitted choices, not necessarily effective actions (blocked
-    actors, protection and mafia vote resolution are decided later).
+    This reports submitted choices, not necessarily effective actions.
     """
-    admins = configured_admin_ids()
-    eligible = admins.intersection(game.get("players", {}))
-    if not eligible or not game.get("started_at"):
+    participants = report_candidates(game)
+    if not participants or not game.get("started_at"):
         return 0
     actor = _event_player(game, actor_id)
     if actor_id and not actor:
@@ -161,9 +207,11 @@ async def queue_night_event(game, chat_id, actor_id, action, targets=(), event_k
     pool = await get_pool()
     async with pool.acquire() as conn:
         rows = await conn.fetch("""
-            SELECT admin_id FROM mafia_admin_watchers
-            WHERE armed = TRUE AND admin_id = ANY($1::BIGINT[])
-        """, list(eligible))
+            SELECT w.admin_id FROM mafia_admin_watchers w
+            WHERE w.armed = TRUE AND w.admin_id = ANY($1::BIGINT[])
+              AND (w.admin_id = ANY($2::BIGINT[])
+                   OR EXISTS (SELECT 1 FROM mafia_admin_access a WHERE a.user_id=w.admin_id))
+        """, list(participants), list(configured_admin_ids()))
         for row in rows:
             await conn.execute("""
                 INSERT INTO mafia_admin_night_events
@@ -174,6 +222,8 @@ async def queue_night_event(game, chat_id, actor_id, action, targets=(), event_k
             """, int(row["admin_id"]), int(chat_id), int(game["started_at"] * 1000),
                  int(game.get("round_id", 0)), int(actor_id or 0), str(event_key),
                  json.dumps(payload, ensure_ascii=False))
+        await update_bridge_health(conn, "night_event", chat_id, len(rows))
+    print(f"[ADMIN BRIDGE] night_event chat={chat_id} eligible={len(participants)} recipients={len(rows)}", flush=True)
     if rows:
         print(f"[ADMIN NIGHT QUEUED] chat={chat_id} round={game.get('round_id')} "
               f"actor={actor_id} action={action} admins={len(rows)}", flush=True)
