@@ -3756,9 +3756,18 @@ def inactivity_applies_to(role):
 
 
 def mark_player_active(game, user_id):
+    """Reset only the activity counter for the phase in which the user acted.
+
+    A daytime vote must not erase two missed nights, and a night action must
+    not erase missed daytime votes.  No other game mechanics are changed.
+    """
     player = game.get("players", {}).get(user_id)
-    if player is not None:
+    if player is None:
+        return
+    phase = game.get("phase")
+    if phase == "night":
         player["inactive_nights"] = 0
+    elif phase in ("voting", "discussion", "morning", "execution_confirmation"):
         player["inactive_days"] = 0
 
 
@@ -3775,7 +3784,7 @@ def record_night_participation(game):
         if not player.get("alive") or not inactivity_applies_to(player.get("role")):
             continue
         if pid in active_ids:
-            mark_player_active(game, pid)
+            player["inactive_nights"] = 0
         elif pid not in game.get("hooked_day", set()):
             player["inactive_nights"] = player.get("inactive_nights", 0) + 1
 
@@ -3788,7 +3797,7 @@ def record_day_participation(game):
         if not player.get("alive") or not inactivity_applies_to(player.get("role")):
             continue
         if pid in game.get("votes", {}):
-            mark_player_active(game, pid)
+            player["inactive_days"] = 0
         elif pid not in game.get("hooked_day", set()):
             player["inactive_days"] = player.get("inactive_days", 0) + 1
 
@@ -4580,6 +4589,8 @@ async def resolve_night(chat_id):
         attack_counts[tid] = attack_counts.get(tid, 0) + 1
 
     guard_intercepted = False
+    guard_protected_targets = set()
+    doctor_saved_targets = set()
     for source, original_target_id in attacks:
         target_id = original_target_id
         if (not guard_intercepted and guard_id and guard_target_id == original_target_id
@@ -4587,6 +4598,7 @@ async def resolve_night(chat_id):
             # Bodyguard physically intercepts the attack, taking its consequences.
             target_id = guard_id
             guard_intercepted = True
+            guard_protected_targets.add(original_target_id)
         target = game["players"].get(target_id)
         if not target or not target.get("alive"):
             continue
@@ -4612,6 +4624,7 @@ async def resolve_night(chat_id):
 
         if not saved and doctor_target_id == target_id:
             saved = True
+            doctor_saved_targets.add(target_id)
 
         # Configurable project approximation, NOT an officially verified TrueMafia
         # survival probability. Defaults to 50%, independently on each attack.
@@ -4632,6 +4645,20 @@ async def resolve_night(chat_id):
             killed_this_night.append(target)
         death_sources[target_id] = source
 
+    # Notify a protected player only when an actual attack was prevented.
+    # Never reveal the healer's/guard's identity or unrelated secret visits.
+    if game_cfg(game).get("action_notifications", True):
+        for saved_id in doctor_saved_targets:
+            try:
+                await send_localized_message(saved_id, "👨🏼‍⚕️ Доктор вылечил тебя этой ночью.")
+            except Exception as exc:
+                print(f"[DOCTOR TARGET NOTICE] user={saved_id}: {type(exc).__name__}")
+        for protected_id in guard_protected_targets:
+            try:
+                await send_localized_message(protected_id, "🛡 Телохранитель защитил тебя от нападения этой ночью.")
+            except Exception as exc:
+                print(f"[BODYGUARD TARGET NOTICE] user={protected_id}: {type(exc).__name__}")
+
     # Always tell Doctor whether their action was applied, even if nobody attacked.
     for did in expected_actors(game, "doctor"):
         target_id = na.get("doctor", {}).get(did)
@@ -4640,9 +4667,12 @@ async def resolve_night(chat_id):
         if did in blocked_ids:
             result = "💃 Тебя заблокировали. Лечение не состоялось."
         elif doctor_target_id == target_id:
+            helped = target_id in doctor_saved_targets
             attacked = any(tid == target_id for _, tid in attacks)
-            result = (f"👨🏼‍⚕️ Ты вылечил {get_name(game, target_id)}. "
-                      + ("На пациента нападали, лечение помогло." if attacked else "На пациента этой ночью не нападали."))
+            outcome = ("На пациента нападали, лечение помогло." if helped else
+                       "На пациента нападали, но лечение не понадобилось." if attacked else
+                       "На пациента этой ночью не нападали.")
+            result = f"👨🏼‍⚕️ Ты вылечил {get_name(game, target_id)}. {outcome}"
         else:
             result = "👨🏼‍⚕️ Лечение не состоялось."
         try:
@@ -5928,6 +5958,7 @@ async def stop_game_command(message: Message):
         await localized_message_answer(message, "❌ Остановить игру может создатель или администратор.")
         return
     await cancel_timer(game)
+    await close_phase_prompts(game)
     await close_vote_reactions(message.chat.id, game)
     confirmation_id = game.pop("execution_message_id", None)
     if confirmation_id:
@@ -5943,20 +5974,11 @@ async def stop_game_command(message: Message):
     await localized_message_answer(message, "❌ Игра остановлена.")
 
 
-@dp.message(Command("leave", "quit", "exit"))
-async def leave_current_game_command(message: Message):
-    """Leave the current game without cancelling it for everybody else."""
-    if message.chat.type not in ("group", "supergroup"):
-        await localized_message_answer(message, "❌ Команду выхода нужно использовать в группе с текущей игрой.")
-        return
-
-    chat_id = message.chat.id
+async def leave_player_from_game(chat_id, user_id):
+    """Remove only this participant. Called from group and private chat alike."""
     game = games.get(chat_id)
-    if not game or message.from_user.id not in game.get("players", {}):
-        await localized_message_answer(message, "❌ Ты не участвуешь в текущей игре.")
-        return
-
-    user_id = message.from_user.id
+    if not game or user_id not in game.get("players", {}):
+        return "❌ Ты не участвуешь в текущей игре."
     player = game["players"][user_id]
 
     if not game.get("started"):
@@ -5964,17 +5986,18 @@ async def leave_current_game_command(message: Message):
         del game["players"][user_id]
         if not game["players"]:
             await cancel_timer(game)
-            del games[chat_id]
-            await localized_message_answer(message, "🚪 Ты вышел из игры. Лобби закрыто, потому что игроков не осталось.")
-            return
+            await cleanup_registration_messages(chat_id, game)
+            if games.get(chat_id) is game:
+                del games[chat_id]
+            await bot.send_message(chat_id, "🚪 Все игроки вышли. Регистрация закрыта.")
+            return "🚪 Ты вышел из игры. Лобби закрыто."
         if was_creator:
             game["creator_id"] = next(iter(game["players"]))
-        await localized_message_answer(message, f"🚪 {esc(message.from_user.full_name)} вышел(а) из текущей игры.")
-        return
+        await update_registration_lobby(chat_id, game)
+        return "🚪 Ты вышел из регистрации. Остальные игроки остались."
 
     if not player.get("alive"):
-        await localized_message_answer(message, "💀 Ты уже выбыл из этой игры.")
-        return
+        return "💀 Ты уже выбыл из этой игры."
 
     player["alive"] = False
     player["left"] = True
@@ -5998,13 +6021,68 @@ async def leave_current_game_command(message: Message):
     }
     template = leave_messages.get(lang, leave_messages["en"])
     if lang not in leave_messages:
-        # Preserve Telegram links, translating only the surrounding sentence.
         masked = template.replace("{name}", "NAMEPLACEHOLDER").replace("{role}", "ROLEPLACEHOLDER")
         translated = await auto_translate(masked, lang)
         if translated and "NAMEPLACEHOLDER" in translated and "ROLEPLACEHOLDER" in translated:
             template = translated.replace("NAMEPLACEHOLDER", "{name}").replace("ROLEPLACEHOLDER", "{role}")
     await bot.send_message(chat_id, template.replace("{name}", name).replace("{role}", role), parse_mode="HTML")
     await check_winner(chat_id)
+    return "🚪 Ты вышел из текущей игры. Остальные продолжают играть."
+
+
+@dp.message(Command("leave", "quit", "exit"))
+async def leave_current_game_command(message: Message):
+    if not message.from_user:
+        return
+    user_id = message.from_user.id
+    if message.chat.type in ("group", "supergroup"):
+        response = await leave_player_from_game(message.chat.id, user_id)
+        await localized_message_answer(message, response)
+        return
+    if message.chat.type != "private":
+        return
+    matches = [cid for cid, game in list(games.items())
+               if user_id in game.get("players", {}) and
+               (not game.get("started") or game["players"][user_id].get("alive"))]
+    if not matches:
+        await message.answer("❌ Ты сейчас не участвуешь в активной игре.")
+        return
+    if len(matches) == 1:
+        response = await leave_player_from_game(matches[0], user_id)
+        await message.answer(response)
+        return
+    # More than one game: never guess which one the player wants to leave.
+    builder = InlineKeyboardBuilder()
+    for cid in matches:
+        try:
+            chat = await bot.get_chat(cid)
+            title = getattr(chat, "title", None) or f"Группа {cid}"
+        except Exception:
+            title = f"Группа {cid}"
+        builder.button(text=str(title)[:45], callback_data=f"leave_select:{cid}")
+    builder.adjust(1)
+    await message.answer("🚪 Из какой игры ты хочешь выйти?", reply_markup=builder.as_markup())
+
+
+@dp.callback_query(lambda c: c.data and c.data.startswith("leave_select:"))
+async def leave_game_private_choice(callback: CallbackQuery):
+    if not callback.from_user or not callback.message or callback.message.chat.type != "private":
+        await callback.answer("Недоступно", show_alert=True)
+        return
+    try:
+        chat_id = int(callback.data.split(":", 1)[1])
+    except (TypeError, ValueError, IndexError):
+        await callback.answer("Неверный выбор", show_alert=True)
+        return
+    # Recheck membership on click: an old keyboard must not affect another game.
+    game = games.get(chat_id)
+    player = game.get("players", {}).get(callback.from_user.id) if game else None
+    if not player or (game.get("started") and not player.get("alive")):
+        await callback.answer("Эта игра уже недоступна", show_alert=True)
+        return
+    await callback.answer("Выход из игры")
+    response = await leave_player_from_game(chat_id, callback.from_user.id)
+    await safe_edit_message(callback.message, response)
 
 
 @dp.message(Command("extend"))
@@ -6170,6 +6248,11 @@ class NightSilenceMiddleware(BaseMiddleware):
                 mark_player_active(game, event.from_user.id)
 
             if game and game.get("started") and game.get("phase") == "night":
+                # Management commands must reach their handlers even at night.
+                # This does not permit ordinary messages to bypass night silence.
+                command = (event.text or "").split(maxsplit=1)[0].split("@", 1)[0].lower()
+                if command in ("/leave", "/quit", "/exit", "/cancel", "/stop"):
+                    return await handler(event, data)
                 # Delete ANY user message: text, /commands, stickers, GIFs,
                 # photos, voice, video, files, polls, etc.
                 try:
@@ -6368,6 +6451,7 @@ async def register_bot_commands():
         BotCommand(command="profile", description="Профиль"),
         BotCommand(command="shop", description="Магазин"),
         BotCommand(command="status", description="Статус игры"),
+        BotCommand(command="leave", description="Выйти из своей игры"),
         BotCommand(command="issue", description="Обращение разработчику"),
     ]
     group_commands = [
@@ -6381,7 +6465,8 @@ async def register_bot_commands():
         BotCommand(command="balance", description="баланс"),
         BotCommand(command="prolong", description="продлить аренду"),
         BotCommand(command="give", description="добавить кристаллы в чат"),
-        BotCommand(command="cancel", description="покинуть текущую игру"),
+        BotCommand(command="cancel", description="отменить всю игру"),
+        BotCommand(command="leave", description="выйти из своей игры"),
         BotCommand(command="share", description="пригласить друзей"),
         BotCommand(command="help", description="помощь"),
         BotCommand(command="mafia", description="создать игру"),
