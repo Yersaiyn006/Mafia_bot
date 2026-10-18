@@ -2143,7 +2143,7 @@ ROLE_DESCRIPTIONS_RU = {
     ROLE_SUICIDE: "Твоя цель - добиться того, чтобы город линчевал тебя на дневном голосовании.",
     ROLE_HOBO: "Ночью наблюдай за выбранным игроком и узнавай, кто приходил к нему.",
     ROLE_LUCKY: "Твоя задача вычислить мафию и на городском собрании линчевать засранцев. Если повезёт, при покушении ты останешься жив.",
-    ROLE_KAMIKAZE: "Днём и ночью ты обычный мирный житель, но если тебя попытаются повесить, то ты сможешь выбрать кого из игроков забрать с собой в могилу.",
+    ROLE_KAMIKAZE: "Если тебя повесят днём, выбери одного игрока, которого заберёшь с собой. Если тебя убьют выстрелом ночью, ты автоматически заберёшь с собой стрелявшего.",
     ROLE_JOURNALIST: "Ночью сравнивай двух игроков и узнавай, играют ли они на одной стороне.",
     ROLE_BODYGUARD: "Ночью защищай выбранного игрока. Если на него нападут, ты примешь удар на себя.",
     ROLE_MAYOR: "На дневном голосовании твой голос считается за два."
@@ -2198,7 +2198,7 @@ ROLE_DESCRIPTIONS_EN = {
         "Whenever someone attempts to kill you, you have a chance to survive."
     ),
     ROLE_KAMIKAZE: (
-        "If you are hanged in the daytime vote, you personally choose one living player to take to the grave with you."
+        "If you are executed by daytime vote, choose one player to take with you. If you are shot at night, you automatically take the shooter with you."
     ),
     ROLE_JOURNALIST: (
         "Each night choose two living players.\n\n"
@@ -2261,14 +2261,14 @@ ROLE_DESCRIPTIONS_KK = {
         "Саған қастандық жасалған сайын аман қалу мүмкіндігің бар."
     ),
     ROLE_KAMIKAZE: (
-        "Егер сені күндізгі дауыс беруде дарға асса, өзіңмен бірге алып кететін бір тірі ойыншыны өзің таңдайсың."
+        "Күндіз дарға асылсаң, өзіңмен бірге бір ойыншыны таңдап аласың. Түнде оққа ұшсаң, атқан адам автоматты түрде сенімен бірге өледі."
     ),
     ROLE_JOURNALIST: (
         "Әр түні екі тірі ойыншыны таңда.\n\n"
         "Олардың бір командада немесе әртүрлі жақта екенін ғана білесің. Нақты рөлдері құпия қалады."
     ),
     ROLE_BODYGUARD: (
-        "Әр түні бір ойыншыны қорға. Оған шабуыл жасалса, соққыны өзіңе аласың."
+        "Жұмыс қарапайым: клиент пен оқтың арасында тұру. Ақысы аз, бірақ адал. Әр түні бір ойыншыны қорға; оған оқ атылса, оның орнына өзің қаза табасың."
     ),
     ROLE_MAYOR: (
         "Сен — Мэрсің. Күндізгі дауыс беруде сенің дауысың екі дауыс болып есептеледі."
@@ -2689,12 +2689,12 @@ SHOP_ITEMS = {
 }
 
 DIAMOND_PACKAGES = [
-    (1, 147),
-    (5, 671),
-    (10, 1222),
-    (15, 1651),
-    (30, 2934),
-    (50, 4276),
+    (1, 175),
+    (5, 810),
+    (10, 1475),
+    (15, 2000),
+    (30, 3550),
+    (50, 5170),
 ]
 
 MONEY_PACKAGES = [
@@ -3462,7 +3462,7 @@ NIGHT_DM_KK = {
     "lawyer": ("👨🏼‍💼 АДВОКАТ", "Кімді қорғайсың?"),
     "hobo": ("🧙🏼‍♂️ БОМЖ", "Кімді бақылайсың?"),
     "journalist": ("📰 ЖУРНАЛИСТ", "Салыстыру үшін бірінші ойыншыны таңда:"),
-    "bodyguard": ("🛡 ОҚҚАҒАР", "Кімді қорғайсың?"),
+    "bodyguard": ("🛡 ОҚҚАҒАР", "Бүгін түнде кімді өз денеңізбен қорғайсыз?"),
 }
 NIGHT_DM_EN = {
     "mafia": ("🤵🏼 MAFIA", "Choose the next victim:"),
@@ -3574,6 +3574,8 @@ async def start_real_game(chat_id):
         player["self_heal_used"] = False
         player["inactive_nights"] = 0
         player["inactive_days"] = 0
+        player["inactive_cycles"] = 0
+        player["cycle_active"] = False
 
     for player_id, player in player_items:
 
@@ -3692,10 +3694,13 @@ async def start_real_game(chat_id):
         # The game chat language controls ALL game-specific private prompts.
         player_lang = game_lang(game)
         prefix = {"kk": "Сен", "ru": "Ты", "en": "You are"}.get(player_lang, "You are")
+        heading = (f"Сіз — {role_name(player['role'], player_lang)}"
+                   if player_lang == "kk" and player["role"] == ROLE_BODYGUARD
+                   else f"{prefix} - {role_name(player['role'], player_lang)}")
         try:
             await bot.send_message(
                 player_id,
-                f"<b>{prefix} - {role_name(player['role'], player_lang)}</b>\n\n"
+                f"<b>{heading}</b>\n\n"
                 f"{role_description(player['role'], player_lang)}",
                 parse_mode="HTML",
             )
@@ -3731,39 +3736,21 @@ async def start_real_game(chat_id):
 
 
 # =========================================================
-# INACTIVITY: TWO DAYS AND TWO NIGHTS
+# INACTIVITY: TWO COMPLETE DAY/NIGHT CYCLES WITHOUT ACTION
 # =========================================================
 
 INACTIVE_REMOVAL_THRESHOLD = 2
 
-# Only the roles marked with red crosses in the customer's settings screenshot
-# are subject to the two-day AND two-night inactivity elimination.
-INACTIVITY_ELIGIBLE_ROLES = frozenset({
-    ROLE_DOCTOR,
-    ROLE_DETECTIVE,
-    ROLE_HOBO,
-    ROLE_HOOKER,
-    ROLE_MANIAC,
-    ROLE_LAWYER,
-    ROLE_JOURNALIST,
-    ROLE_BODYGUARD,
-    ROLE_MAYOR,
-})
-
-
-def inactivity_applies_to(role):
-    return role in INACTIVITY_ELIGIBLE_ROLES
+# Any living player can participate via night action, day vote or discussion.
+# This also covers passive roles that have no nightly choice.
 
 
 def mark_player_active(game, user_id):
-    """Reset only the activity counter for the phase in which the user acted.
-
-    A daytime vote must not erase two missed nights, and a night action must
-    not erase missed daytime votes.  No other game mechanics are changed.
-    """
+    """Any real participation during the cycle prevents inactivity removal."""
     player = game.get("players", {}).get(user_id)
-    if player is None:
+    if player is None or not player.get("alive"):
         return
+    player["cycle_active"] = True
     phase = game.get("phase")
     if phase == "night":
         player["inactive_nights"] = 0
@@ -3772,8 +3759,6 @@ def mark_player_active(game, user_id):
 
 
 def record_night_participation(game):
-    # Each night counts for a living participant. Passive roles have no night
-    # button, but they can demonstrate activity by voting the following day.
     actions = game.get("night_actions", {})
     active_ids = {
         actor_id for action in NIGHT_ACTION_ORDER
@@ -3781,39 +3766,52 @@ def record_night_participation(game):
         if target is not None
     }
     for pid, player in game["players"].items():
-        if not player.get("alive") or not inactivity_applies_to(player.get("role")):
+        if not player.get("alive"):
             continue
         if pid in active_ids:
+            mark_player_active(game, pid)
             player["inactive_nights"] = 0
         elif pid not in game.get("hooked_day", set()):
             player["inactive_nights"] = player.get("inactive_nights", 0) + 1
 
 
 def record_day_participation(game):
+    """Count inactivity exactly once at the end of each completed day.
+
+    Night action, daytime vote/skip, and group discussion count as activity.
+    A Hooker-blocked player is not penalized for being unable to vote.
+    """
     if game.get("activity_day_recorded") == game.get("day"):
         return
     game["activity_day_recorded"] = game.get("day")
     for pid, player in game["players"].items():
-        if not player.get("alive") or not inactivity_applies_to(player.get("role")):
+        if not player.get("alive"):
             continue
-        if pid in game.get("votes", {}):
+        voted = pid in game.get("votes", {})
+        if voted:
             player["inactive_days"] = 0
         elif pid not in game.get("hooked_day", set()):
             player["inactive_days"] = player.get("inactive_days", 0) + 1
+        if pid in game.get("hooked_day", set()):
+            # Being silenced is not voluntary inactivity.
+            player["inactive_cycles"] = 0
+        elif player.get("cycle_active", False) or voted:
+            player["inactive_cycles"] = 0
+        else:
+            player["inactive_cycles"] = player.get("inactive_cycles", 0) + 1
 
 
 async def eliminate_inactive_players(chat_id, game):
-    """Eliminate players missing two consecutive days AND two nights.
+    """Eliminate players after two completed cycles without any action.
 
-    Death announcements are permanent game events. Recheck victory immediately,
-    including when all participants are eliminated in the same batch.
+    All roles, including passive town roles, may show activity by voting or
+    discussing. Night choices also count. Check victory after elimination.
     """
     eliminated = []
     for pid, player in game["players"].items():
-        if not player.get("alive") or not inactivity_applies_to(player.get("role")):
+        if not player.get("alive"):
             continue
-        if (player.get("inactive_nights", 0) >= INACTIVE_REMOVAL_THRESHOLD
-                and player.get("inactive_days", 0) >= INACTIVE_REMOVAL_THRESHOLD):
+        if player.get("inactive_cycles", 0) >= INACTIVE_REMOVAL_THRESHOLD:
             player["alive"] = False
             player["left"] = True
             eliminated.append((pid, player))
@@ -3895,7 +3893,7 @@ ACTION_PROMPTS = {
     "lawyer": ("👨🏼‍💼 АДВОКАТ", "Кого сделать своим подзащитным этой ночью?"),
     "hobo": ("🧙🏼‍♂️ БОМЖ", "За кем ты хочешь наблюдать этой ночью?"),
     "journalist": ("📰 ЖУРНАЛИСТ", "Выбери первого игрока для сравнения:"),
-    "bodyguard": ("🛡 ТЕЛОХРАНИТЕЛЬ", "Кого защитить этой ночью?"),
+    "bodyguard": ("🛡 ТЕЛОХРАНИТЕЛЬ", "Кого ты защитишь своим телом этой ночью?"),
 }
 
 ACTION_CONFIRM_TITLES = {
@@ -4129,6 +4127,9 @@ async def night_phase(chat_id):
     await close_phase_prompts(game)
     await clear_expired_hooker_block(chat_id, game)
     game["phase"] = "night"
+    for player in game["players"].values():
+        if player.get("alive"):
+            player["cycle_active"] = False
     game["night_resolution_started"] = False
     game["night_closing"] = False
     game["round_id"] += 1
@@ -4266,6 +4267,8 @@ async def night_action(callback: CallbackQuery):
             await localized_callback_answer(callback, "❌ Пропуск действия отключён.", show_alert=True)
             return
         game["night_actions"][action][user_id] = None
+        # Explicitly pressing Skip is participation, not being AFK.
+        mark_player_active(game, user_id)
         await report_private_night_event(game, game_chat_id, user_id, action, (), "skip")
         complete_phase_prompt(game, callback.message)
         game.get("journalist_first", {}).pop(user_id, None)
@@ -4353,6 +4356,20 @@ async def night_action(callback: CallbackQuery):
                 await bot.send_message(mafia_id, vote_line)
             except Exception:
                 pass
+    elif action == "bodyguard":
+        # Keep selection and confirmation as two distinct Telegram messages.
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        lang = game_lang(game)
+        target_name = stable_player_label(game, target_id)
+        confirmation = {
+            "kk": f"🛡 {target_name} бүгін түнде сіздің қорғауыңызда.",
+            "ru": f"🛡 Сегодня ночью ты защищаешь {target_name}.",
+            "en": f"🛡 Tonight you are protecting {target_name}.",
+        }.get(lang, f"🛡 Tonight you are protecting {target_name}.")
+        await bot.send_message(user_id, confirmation)
     else:
         text = f"{ACTION_CONFIRM_TITLES[action]}\n\nИгрок: {stable_player_label(game, target_id)}\n\n⏳ Итог действия придёт после завершения ночи."
         await safe_edit_message(callback.message, text)
@@ -4588,17 +4605,23 @@ async def resolve_night(chat_id):
     for source, tid in attacks:
         attack_counts[tid] = attack_counts.get(tid, 0) + 1
 
-    guard_intercepted = False
     guard_protected_targets = set()
+    guard_was_alive = bool(guard_id and game["players"].get(guard_id, {}).get("alive"))
     doctor_saved_targets = set()
+    kamikaze_revenge = []
     for source, original_target_id in attacks:
         target_id = original_target_id
-        if (not guard_intercepted and guard_id and guard_target_id == original_target_id
-                and game["players"].get(guard_id, {}).get("alive")):
-            # Bodyguard physically intercepts the attack, taking its consequences.
-            target_id = guard_id
-            guard_intercepted = True
+        if guard_was_alive and guard_target_id == original_target_id:
+            # The client's EVERY bullet is intercepted, even simultaneous shots.
+            # The Bodyguard sacrifices themselves; ordinary shields/healing do
+            # not prevent the explicitly requested sacrifice mechanic.
             guard_protected_targets.add(original_target_id)
+            guard = game["players"][guard_id]
+            guard["alive"] = False
+            if guard not in killed_this_night:
+                killed_this_night.append(guard)
+                death_sources[guard_id] = "bodyguard"
+            continue
         target = game["players"].get(target_id)
         if not target or not target.get("alive"):
             continue
@@ -4644,18 +4667,43 @@ async def resolve_night(chat_id):
         if target not in killed_this_night:
             killed_this_night.append(target)
         death_sources[target_id] = source
+        if target.get("role") == ROLE_KAMIKAZE:
+            # A KAMIKAZE shot at night explodes automatically. In particular,
+            # a Commissioner shooting Kamikaze dies in the same night.
+            shooter = {"mafia": mafia_executor_id, "maniac": maniac_id,
+                       "commissioner": detective_id}.get(source)
+            if shooter and shooter != target_id:
+                kamikaze_revenge.append((target_id, shooter))
 
-    # Notify a protected player only when an actual attack was prevented.
-    # Never reveal the healer's/guard's identity or unrelated secret visits.
+    for kamikaze_id, shooter_id in kamikaze_revenge:
+        shooter = game["players"].get(shooter_id)
+        if shooter and shooter.get("alive"):
+            shooter["alive"] = False
+            killed_this_night.append(shooter)
+            death_sources[shooter_id] = "kamikaze"
+
+    # Separate private bubbles for the Doctor's visit vs a successful save.
+    # A visit alone must never be described as a successful rescue.
     if game_cfg(game).get("action_notifications", True):
-        for saved_id in doctor_saved_targets:
+        if doctor_target_id is not None:
+            doctor_saved = doctor_target_id in doctor_saved_targets
+            doctor_notice = {
+                "ru": ("👨🏼‍⚕️ Доктор вылечил тебя" if doctor_saved else "👨🏼‍⚕️ Доктор приходил к тебе в гости"),
+                "kk": ("👨🏼‍⚕️ Дәрігер сені емдеп құтқарды" if doctor_saved else "👨🏼‍⚕️ Дәрігер саған қонаққа келді"),
+                "en": ("👨🏼‍⚕️ The Doctor saved you" if doctor_saved else "👨🏼‍⚕️ The Doctor visited you"),
+            }.get(game_lang(game), "👨🏼‍⚕️ The Doctor saved you" if doctor_saved else "👨🏼‍⚕️ The Doctor visited you")
             try:
-                await send_localized_message(saved_id, "👨🏼‍⚕️ Доктор вылечил тебя этой ночью.")
+                await bot.send_message(doctor_target_id, doctor_notice)
             except Exception as exc:
-                print(f"[DOCTOR TARGET NOTICE] user={saved_id}: {type(exc).__name__}")
+                print(f"[DOCTOR TARGET NOTICE] user={doctor_target_id}: {type(exc).__name__}")
         for protected_id in guard_protected_targets:
             try:
-                await send_localized_message(protected_id, "🛡 Телохранитель защитил тебя от нападения этой ночью.")
+                guard_notice = {
+                    "kk": "🛡 Оққағар сені осы түні оқтан қорғады.",
+                    "ru": "🛡 Телохранитель защитил тебя от нападения этой ночью.",
+                    "en": "🛡 The Bodyguard protected you from an attack tonight.",
+                }.get(game_lang(game), "🛡 The Bodyguard protected you from an attack tonight.")
+                await bot.send_message(protected_id, guard_notice)
             except Exception as exc:
                 print(f"[BODYGUARD TARGET NOTICE] user={protected_id}: {type(exc).__name__}")
 
@@ -4827,6 +4875,18 @@ async def resolve_night(chat_id):
                 )
             except Exception:
                 pass
+            if dead_id == guard_id and guard_protected_targets:
+                # Separate message AFTER the standard death notice.
+                client = stable_player_label(game, guard_target_id)
+                text = {
+                    "kk": f"🛡 Сіз {client} үшін өз денеңізді қалқан еттіңіз. Жұмыс орындалды.",
+                    "ru": f"🛡 Ты прикрыл собой {client}. Работа выполнена.",
+                    "en": f"🛡 You shielded {client} with your body. Mission complete.",
+                }.get(game_lang(game), f"🛡 You shielded {client} with your body. Mission complete.")
+                try:
+                    await bot.send_message(dead_id, text)
+                except Exception as exc:
+                    print(f"[BODYGUARD SACRIFICE NOTICE] user={dead_id}: {type(exc).__name__}")
     if game_cfg(game).get("mute_dead", True):
         for dead in killed_this_night:
             dead_id = get_player_id(game, dead)
@@ -4887,6 +4947,19 @@ async def build_night_death_message(game, player, player_id):
         text = f"{beginning} {player_name} {ending}"
 
     source = game.get("night_death_sources", {}).get(player_id)
+    if source == "kamikaze":
+        explosion = {
+            "kk": "💣 Камикадзенің жарылысынан қаза тапты.",
+            "ru": "💣 Погиб от взрыва Камикадзе.",
+            "en": "💣 Killed by the Kamikaze explosion.",
+        }.get(lang, "💣 Killed by the Kamikaze explosion.")
+        text += "\n" + explosion
+    elif source == "bodyguard":
+        text += "\n" + {
+            "kk": "🛡 Қорғаған ойыншы үшін өзін құрбан етті.",
+            "ru": "🛡 Погиб, закрыв собой подопечного.",
+            "en": "🛡 Died shielding their client.",
+        }.get(lang, "🛡 Died shielding their client.")
     killer_role = MORNING_KILLER_ROLES.get(source)
     if killer_role:
         if lang == "kk":
@@ -4975,10 +5048,8 @@ async def discussion_phase(chat_id):
 
     game["phase"] = "discussion"
 
-    await bot.send_message(chat_id, await game_phrase(
-        game, "discussion", seconds=int(game_cfg(game)['timings'].get('day', DISCUSSION_TIME))
-    ))
-
+    # Customer requested no separate DISCUSSION announcement.
+    # The phase and its configured timer are intentionally preserved.
     current_round = game["round_id"]
 
     start_timer(game, discussion_timer(chat_id, current_round))
@@ -5276,12 +5347,15 @@ async def voting_timeout(chat_id, round_id):
     missing = [pid for pid in alive_ids if pid not in game["votes"]]
 
     if missing:
-        await send_localized_message(
-            chat_id,
-            "⏱️ Время голосования закончилось.\n\n"
-            f"❌ Не проголосовали: {len(missing)}\n"
-            "Их голоса учитываться не будут."
-        )
+        lang = game_lang(game)
+        heading, footer = {
+            "ru": ("⏱️ Время голосования закончилось.", "Их голоса учитываться не будут."),
+            "kk": ("⏱️ Дауыс беру уақыты аяқталды.", "Олардың дауыстары есептелмейді."),
+            "en": ("⏱️ Voting has ended.", "Their votes will not be counted."),
+        }.get(lang, ("⏱️ Voting has ended.", "Their votes will not be counted."))
+        label = {"ru": "Не проголосовали", "kk": "Дауыс бермегендер", "en": "Did not vote"}.get(lang, "Did not vote")
+        names = "\n".join(f"• {mention(pid, stable_player_label(game, pid))}" for pid in missing)
+        await bot.send_message(chat_id, f"{heading}\n\n❌ {label}: {len(missing)}\n{names}\n\n{footer}", parse_mode="HTML")
 
     await resolve_voting(chat_id)
 
@@ -5552,13 +5626,15 @@ async def execute_day_candidate(chat_id, eliminated_id, yes_votes, no_votes):
         text = (f"🤵🏻 <b>{esc(BOT_DISPLAY_NAME)}:</b>\n"
                 f"<b>Day voting results:</b>\n"
                 f"{yes_votes} 👍 | {no_votes} 👎\n\n{voter_name} was executed.")
-    if game_cfg(game).get("show_roles", True):
-        text += f"\n\n{voter_name} — {esc(role_name(eliminated['role'], lang))}"
     if lang not in ("kk", "ru", "en"):
-        # For other languages translate the fixed English wording only;
-        # preserve Telegram anchors and role labels.
         text = await localize_game_text(game, text)
     await bot.send_message(chat_id, text, parse_mode="HTML")
+    if game_cfg(game).get("show_roles", True):
+        # A separate Telegram bubble, not a continuation of the vote tally.
+        await bot.send_message(
+            chat_id, f"{voter_name} — {esc(role_name(eliminated['role'], lang))}",
+            parse_mode="HTML",
+        )
     game["last_vote_result_id"] = None
     game["vote_reactions"] = {"yes": set(), "no": set()}
 
