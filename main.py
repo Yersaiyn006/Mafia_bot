@@ -2,6 +2,12 @@ import asyncio
 import sys
 import owner_features as owner
 import admin_ui
+import reliable_runtime
+import night_rules
+import safe_economy
+import localization
+import logging
+import copy
 import html as html_utils
 import json
 import os
@@ -51,6 +57,7 @@ bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 owner.install(sys.modules[__name__])
 admin_ui.install(sys.modules[__name__])
+runtime = reliable_runtime.install(sys.modules[__name__])
 
 BOT_USERNAME = None
 BOT_DISPLAY_NAME = "Mafia"
@@ -211,6 +218,7 @@ def stx(lang, key):
 
 
 TRANSLATION_CACHE = {}
+_OFFLINE_PHRASES = None
 DYNAMIC_LABELS = {}
 
 
@@ -246,6 +254,12 @@ async def auto_translate(text, target_lang):
     """Strict RU/KK localization. Source language is explicit, never auto/Uzbek."""
     if not text or not target_lang:
         return text
+    global _OFFLINE_PHRASES
+    if _OFFLINE_PHRASES is None:
+        _OFFLINE_PHRASES = localization.Phrasebook(sys.modules[__name__])
+    offline = _OFFLINE_PHRASES.translate(str(text), target_lang)
+    if offline is not None:
+        return offline
 
     target_lang = "kk" if target_lang == "kk" else "ru" if target_lang == "ru" else target_lang
     source_lang = detect_game_source_language(text)
@@ -431,6 +445,8 @@ async def fast_ack(callback, text=None):
 
 async def localized_callback_answer(callback, text=None, **kwargs):
     if callback.id in ACKED_CALLBACKS:
+        if text and kwargs.get("show_alert"):
+            await bot.send_message(callback.from_user.id,text)
         return
     if text is not None:
         chat_id = callback.message.chat.id if callback.message else callback.from_user.id
@@ -525,6 +541,7 @@ MISC_OPTIONS = {
     "moderator_features":"🏅 Функции модератора",
     "mafia_count":"🤵🏻 Кол-во мафии",
     "secret_voting":"🙋 Тайное голосование",
+    "confirmation_quorum":"⚖️ Кворум подтверждения",
     "show_targets":"🎃 Показывать цели",
     "show_roles":"🕵🏻 Показывать роли",
     "show_emoji":"😨 Показывать emoji",
@@ -576,6 +593,7 @@ def default_chat_settings():
         "mafia_count": 0, "secret_voting": False, "show_targets": False,
         "show_roles": True, "show_emoji": True, "friendly_fire": False,
         "action_notifications": True,
+        "confirmation_quorum": 0,
         "profanity_filter": False, "skip_night": False, "skip_voting": False,
         "protect_content": False, "journalist_article": True,
     }
@@ -649,7 +667,9 @@ async def save_chat_settings(chat_id):
 
 def game_cfg(game):
     chat_id=game.get("chat_id")
-    return get_chat_settings(chat_id) if chat_id is not None else game.get("settings", default_chat_settings())
+    if game.get("started"):
+        return game.get("settings",default_chat_settings())
+    return get_chat_settings(chat_id) if chat_id is not None else game.get("settings",default_chat_settings())
 
 
 def game_lang(game):
@@ -719,7 +739,7 @@ async def is_settings_admin(chat_id, user_id):
     cfg=get_chat_settings(chat_id)
     owner_id = cfg.get("owner_id")
     if owner_id is not None:
-        return owner_id == user_id
+        return owner_id == user_id and await is_group_admin(chat_id,user_id)
     # Старые группы, где бот был добавлен до обновления: первый реальный админ
     # сможет открыть настройки и будет сохранён как владелец настроек.
     try:
@@ -806,12 +826,23 @@ def misc_menu_keyboard(chat_id):
     cfg=get_chat_settings(chat_id); lang=cfg.get("language","ru")
     b=InlineKeyboardBuilder()
     for key,label in MISC_OPTIONS.items():
-        if key=="mafia_count":
+        if key=="confirmation_quorum":
+            b.button(text=ui_label(lang,label),callback_data=f"st:quorum:{chat_id}")
+        elif key=="mafia_count":
             b.button(text=ui_label(lang, label), callback_data=f"st:mafiacount:{chat_id}")
         else:
             b.button(text=ui_label(lang, label), callback_data=f"st:bool:{key}:misc:{chat_id}")
     b.button(text=stx(lang,"back"), callback_data=f"st:home:{chat_id}")
     b.adjust(1)
+    return b.as_markup()
+
+
+def confirmation_quorum_keyboard(chat_id):
+    cfg=get_chat_settings(chat_id);b=InlineKeyboardBuilder();lang=cfg.get("language","ru")
+    for value in (0,25,50,75,100):
+        label=({"ru":"Без кворума","kk":"Кворумсыз","en":"No quorum"}.get(lang,"No quorum") if value==0 else f"{value}%")
+        b.button(text=f"{label} {mark(cfg.get('confirmation_quorum',0)==value)}",callback_data=f"st:setquorum:{value}:{chat_id}")
+    b.button(text=stx(lang,"back"),callback_data=f"st:misc:{chat_id}");b.adjust(1)
     return b.as_markup()
 
 
@@ -930,6 +961,22 @@ async def settings_callbacks(callback: CallbackQuery):
     if not await is_settings_admin(chat_id,callback.from_user.id):
         await localized_callback_answer(callback, "Нет доступа",show_alert=True); return
     cfg=get_chat_settings(chat_id); lang=cfg.get("language","ru")
+    arity={"home":3,"roles":3,"role":4,"doncheck":3,"timings":3,"timing":4,"settime":5,
+           "mute":3,"misc":3,"bool":5,"setbool":5,"mafiacount":3,"setmafia":4,"lang":3,
+           "setlang":4,"roleorder":3,"rup":4,"rdown":4,"rreset":3,"nop":3,"exit":3,"quorum":3,"setquorum":4}
+    valid=action in arity and len(parts)==arity[action]
+    if valid and action=="settime":
+        allowed=[v for v,_ in LEAVE_OPTIONS] if parts[2]=="leave_limit" else TIMING_OPTIONS.get(parts[2],[])
+        valid=parts[3].isdigit() and int(parts[3]) in allowed
+    if valid and action=="setbool":
+        key=parts[2]
+        valid=parts[3] in ("0","1") and (key in BOOL_DESCRIPTIONS or (key.startswith("role.") and key[5:] in ROLE_SETTINGS_UI_ORDER))
+    if valid and action=="setquorum":valid=parts[2] in ("0","25","50","75","100")
+    if valid and action=="setmafia":valid=parts[2].isdigit() and 0<=int(parts[2])<=8
+    if valid and action in ("role","rup","rdown"):valid=parts[2] in ROLE_SETTINGS_UI_ORDER
+    if not valid:
+        await localized_callback_answer(callback,"❌ Ошибка настроек",show_alert=True)
+        return
 
     if action=="home":
         await send_settings_home(callback.from_user.id,chat_id,callback.message)
@@ -977,6 +1024,13 @@ async def settings_callbacks(callback: CallbackQuery):
         else:
             prompt=BOOL_DESCRIPTIONS.get(key,key); cur=val
         await settings_edit(callback.message, chat_id,f"{prompt}",yesno_keyboard(chat_id,key,cur,back))
+    elif action in ("quorum","setquorum"):
+        if action=="setquorum":
+            cfg["confirmation_quorum"]=int(parts[2]);await save_chat_settings(chat_id)
+        prompt={"ru":"Какая доля живых незаблокированных игроков должна участвовать в подтверждении казни? При недоборе кворума казнь отменяется.",
+                "kk":"Дарға асуды растауға тірі, тосқауыл қойылмаған ойыншылардың қанша пайызы қатысуы керек? Кворум жиналмаса, дарға асу тоқтатылады.",
+                "en":"What percentage of eligible living players must participate in execution confirmation? Without quorum, execution is cancelled."}.get(lang,"Choose the execution confirmation quorum.")
+        await settings_edit(callback.message,chat_id,prompt,confirmation_quorum_keyboard(chat_id))
     elif action=="mafiacount":
         await settings_edit(callback.message, chat_id,f"Выберите количество мафии. «Авто» рассчитывает число по размеру игры.",mafia_count_keyboard(chat_id))
     elif action=="setmafia":
@@ -1417,7 +1471,7 @@ def create_game_state(creator_id, chat_id=None):
     return {
         "creator_id": creator_id,
         "chat_id": chat_id,
-        "settings": get_chat_settings(chat_id).copy() if chat_id is not None else default_chat_settings(),
+        "settings": copy.deepcopy(get_chat_settings(chat_id)) if chat_id is not None else default_chat_settings(),
         "players": {},
         "started": False,
         "phase": "lobby",
@@ -1547,11 +1601,15 @@ def stable_player_label(game, player_id):
 # =========================================================
 
 async def run_limited(items, worker, concurrency=7):
-    sem = asyncio.Semaphore(concurrency)
+    sem=asyncio.Semaphore(concurrency)
     async def run(item):
-        async with sem:
-            return await worker(item)
-    return await asyncio.gather(*(run(item) for item in items), return_exceptions=True)
+        async with sem:return await worker(item)
+    results=await asyncio.gather(*(run(item) for item in items),return_exceptions=True)
+    errors=[result for result in results if isinstance(result,BaseException)]
+    if errors:
+        for error in errors:logging.getLogger("mafia.runtime").error("Parallel operation failed: %s",type(error).__name__)
+        raise errors[0]
+    return results
 
 
 async def remove_message_later(chat_id, message_id, delay=7):
@@ -1597,7 +1655,7 @@ async def cancel_timer(game):
 
 
 def start_timer(game, coroutine):
-    task = asyncio.create_task(coroutine)
+    task = runtime.spawn(coroutine, game.get("chat_id"), "game timer")
     game["timer_task"] = task
 
 
@@ -1688,20 +1746,21 @@ async def registration_timeout(chat_id, round_id):
             await asyncio.sleep(1)
     except asyncio.CancelledError:
         return
-    game = games.get(chat_id)
-    if not game or game.get("started") or game.get("phase") != "lobby" or game.get("round_id") != round_id:
-        return
-    if len(game["players"]) < MIN_PLAYERS:
-        await send_localized_message(chat_id, f"Недостаточно игроков для начала игры. Минимум {MIN_PLAYERS}.")
-        await cleanup_registration_messages(chat_id, game)
-        games.pop(chat_id, None)
-        return
-    ok, missing = await bot_game_admin_check(chat_id)
-    if not ok:
-        await send_localized_message(chat_id, admin_required_text(missing))
-        game["registration_deadline"] = None
-        return
-    await start_real_game(chat_id)
+    async with runtime.lock(chat_id):
+        game = games.get(chat_id)
+        if not game or game.get("started") or game.get("phase") != "lobby" or game.get("round_id") != round_id:
+            return
+        if len(game["players"]) < MIN_PLAYERS:
+            await send_localized_message(chat_id, f"Недостаточно игроков для начала игры. Минимум {MIN_PLAYERS}.")
+            await cleanup_registration_messages(chat_id, game)
+            games.pop(chat_id, None)
+            return
+        ok, missing = await bot_game_admin_check(chat_id)
+        if not ok:
+            await send_localized_message(chat_id, admin_required_text(missing))
+            game["registration_deadline"] = None
+            return
+        await start_real_game(chat_id)
 
 
 async def cleanup_registration_messages(chat_id, game):
@@ -1716,16 +1775,37 @@ async def cleanup_registration_messages(chat_id, game):
 
 
 async def set_member_muted(chat_id, user_id, muted):
-    # Telegram cannot restrict administrators. Do not repeatedly try.
-    if await is_group_admin(chat_id, user_id):
+    game=games.get(chat_id)
+    if game is None:
         return
-    try:
-        await bot.restrict_chat_member(
-            chat_id, user_id,
-            permissions=ChatPermissions(can_send_messages=(not muted))
-        )
-    except Exception:
-        pass
+    managed=game.setdefault("managed_permissions",{})
+    if not muted:
+        previous=managed.get(user_id,managed.get(str(user_id)))
+        if previous is None:
+            return
+        await runtime.restore_permissions(chat_id,user_id,previous)
+        managed.pop(user_id,None);managed.pop(str(user_id),None)
+        await runtime.checkpoint(chat_id,game)
+        return
+    if user_id in managed or str(user_id) in managed:
+        return
+    member=await bot.get_chat_member(chat_id,user_id)
+    status=getattr(member.status,"value",member.status)
+    if status in ("administrator","creator","left","kicked"):
+        return
+    if status == "restricted":
+        original={key:bool(getattr(member,key,False)) for key in ChatPermissions.model_fields}
+        until=getattr(member,"until_date",None)
+        until=int(until.timestamp()) if hasattr(until,"timestamp") else int(until or 0)
+    else:
+        chat=await bot.get_chat(chat_id)
+        if not chat.permissions:
+            raise RuntimeError("Не удалось прочитать исходные права группы")
+        original=chat.permissions.model_dump(exclude_none=True);until=0
+    managed[user_id]={"permissions":original,"until_date":until}
+    # Write-ahead journal: recovery remains possible even if the process dies after restrict.
+    await runtime.checkpoint(chat_id,game)
+    await bot.restrict_chat_member(chat_id,user_id,permissions=ChatPermissions(can_send_messages=False),use_independent_chat_permissions=True)
 
 
 async def apply_night_mutes(chat_id, game):
@@ -1964,6 +2044,9 @@ async def create_game(message: Message):
         return
 
     if chat_id in games:
+        if games[chat_id].get("phase")=="aborted":
+            await localized_message_answer(message,"⚠️ Предыдущая партия отменена. Ещё выполняется восстановление прав участников; повтори /game позже.")
+            return
         await localized_message_answer(message, "❌ В этой группе уже есть активная игра.")
         return
 
@@ -1996,7 +2079,7 @@ async def create_game(message: Message):
         except Exception:
             pass
     start_timer(game, registration_timeout(chat_id, game["round_id"]))
-    asyncio.create_task(notify_next_game_subscribers(chat_id, message.chat.title or "Mafia"))
+    runtime.spawn(notify_next_game_subscribers(chat_id, message.chat.title or "Mafia"), label="next-game notifications")
 
 
 # =========================================================
@@ -2519,6 +2602,9 @@ def role_description(role, lang="ru"):
 users = {}
 
 
+_saved_users = {}
+
+
 async def load_users_from_db():
     pool = await get_pool()
     async with pool.acquire() as conn:
@@ -2542,81 +2628,68 @@ async def load_users_from_db():
             "language": row["language"],
         }
 
+    _saved_users.clear()
+    _saved_users.update(copy.deepcopy(users))
     print(f"✅ Загружено пользователей из PostgreSQL: {len(users)}")
+
+
+_WALLET_FIELDS = ("money","diamonds","protection","documents","active_role")
+
+
+async def _persist_user(conn,uid,user):
+    baseline=_saved_users.get(uid,user)
+    values=[int(user.get(key,0)) for key in _WALLET_FIELDS]
+    deltas=[value-int(baseline.get(key,0)) for key,value in zip(_WALLET_FIELDS,values)]
+    if any(value<0 or value>2147483647 for value in values):
+        raise ValueError("Некорректный баланс пользователя")
+    row=await conn.fetchrow("""INSERT INTO users(telegram_id,name,money,diamonds,protection,documents,active_role,language)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(telegram_id) DO UPDATE SET
+      name=EXCLUDED.name,money=users.money+$9,diamonds=users.diamonds+$10,
+      protection=users.protection+$11,documents=users.documents+$12,
+      active_role=((COALESCE(NULLIF(users.active_role,''),'0')::BIGINT)+$13)::TEXT,
+      language=EXCLUDED.language,updated_at=NOW()
+      WHERE users.money::BIGINT+$9 BETWEEN 0 AND 2147483647
+        AND users.diamonds::BIGINT+$10 BETWEEN 0 AND 2147483647
+        AND users.protection::BIGINT+$11 BETWEEN 0 AND 2147483647
+        AND users.documents::BIGINT+$12 BETWEEN 0 AND 2147483647
+        AND COALESCE(NULLIF(users.active_role,''),'0')::BIGINT+$13 BETWEEN 0 AND 2147483647
+      RETURNING money,diamonds,protection,documents,active_role""",
+      uid,user.get("name",""),values[0],values[1],values[2],values[3],str(values[4]),user.get("language","kk"),*deltas)
+    if row is None:raise ValueError("Изменение баланса отклонено")
+    saved=copy.deepcopy(user)
+    for field in _WALLET_FIELDS:saved[field]=int(row[field] or 0)
+    return saved
+
+
+def _merge_saved_user(uid,captured,saved):
+    current=users.get(uid)
+    if current is not None:
+        for field in _WALLET_FIELDS:
+            current[field]=saved[field]+int(current.get(field,0))-int(captured.get(field,0))
+    _saved_users[uid]=saved
 
 
 @owner.serialized
 async def save_user(user_id):
-    user = users.get(user_id)
-    if not user:
-        return
-
-    pool = await get_pool()
+    user=copy.deepcopy(users.get(user_id))
+    if not user:return
+    pool=await get_pool()
     async with pool.acquire() as conn:
-        await conn.execute(
-            """
-            INSERT INTO users (
-                telegram_id, name, money, diamonds, protection,
-                documents, active_role, language
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-            ON CONFLICT (telegram_id) DO UPDATE SET
-                name = EXCLUDED.name,
-                money = EXCLUDED.money,
-                diamonds = EXCLUDED.diamonds,
-                protection = EXCLUDED.protection,
-                documents = EXCLUDED.documents,
-                active_role = EXCLUDED.active_role,
-                language = EXCLUDED.language,
-                updated_at = NOW()
-            """,
-            user_id,
-            user.get("name", ""),
-            int(user.get("money", 0)),
-            int(user.get("diamonds", 0)),
-            int(user.get("protection", 0)),
-            int(user.get("documents", 0)),
-            str(user.get("active_role", 0)),
-            user.get("language", "kk"),
-        )
+        async with conn.transaction():
+            saved=await _persist_user(conn,user_id,user)
+    _merge_saved_user(user_id,user,saved)
 
 
 @owner.serialized
 async def save_users():
-    """Сохраняет текущее состояние всех пользователей в PostgreSQL."""
-    if not users:
-        return
-
-    pool = await get_pool()
+    """Only changed rows; delta updates never overwrite an acknowledged SQL receipt."""
+    changed={uid:copy.deepcopy(user) for uid,user in list(users.items()) if _saved_users.get(uid)!=user}
+    if not changed:return
+    saved={};pool=await get_pool()
     async with pool.acquire() as conn:
         async with conn.transaction():
-            for user_id, user in users.items():
-                await conn.execute(
-                    """
-                    INSERT INTO users (
-                        telegram_id, name, money, diamonds, protection,
-                        documents, active_role, language
-                    )
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-                    ON CONFLICT (telegram_id) DO UPDATE SET
-                        name = EXCLUDED.name,
-                        money = EXCLUDED.money,
-                        diamonds = EXCLUDED.diamonds,
-                        protection = EXCLUDED.protection,
-                        documents = EXCLUDED.documents,
-                        active_role = EXCLUDED.active_role,
-                        language = EXCLUDED.language,
-                        updated_at = NOW()
-                    """,
-                    user_id,
-                    user.get("name", ""),
-                    int(user.get("money", 0)),
-                    int(user.get("diamonds", 0)),
-                    int(user.get("protection", 0)),
-                    int(user.get("documents", 0)),
-                    str(user.get("active_role", 0)),
-                    user.get("language", "kk"),
-                )
+            for uid,user in changed.items():saved[uid]=await _persist_user(conn,uid,user)
+    for uid,user in changed.items():_merge_saved_user(uid,user,saved[uid])
 
 
 def get_user(user_id, name=None):
@@ -2641,7 +2714,7 @@ def get_user(user_id, name=None):
     # Поэтому сохраняем создание/смену имени фоново, не меняя механику бота.
     if created_or_changed:
         try:
-            asyncio.get_running_loop().create_task(save_user(user_id))
+            runtime.spawn(save_user(user_id), label="save user")
         except RuntimeError:
             pass
 
@@ -3295,10 +3368,7 @@ async def shop_buy(callback: CallbackQuery):
         await localized_callback_answer(callback, t(user_id, key), show_alert=True)
         return
 
-    profile[item["currency"]] -= item["cost"]
-    profile[item["stat"]] += 1
-
-    await save_users()
+    await safe_economy.purchase_shop(sys.modules[__name__],user_id,item_key,callback.id)
 
     await localized_callback_answer(callback, 
         t(user_id, "bought", item=t(user_id, item["name_key"]))
@@ -3413,40 +3483,21 @@ async def money_buy(callback: CallbackQuery):
 
 @dp.pre_checkout_query()
 async def pre_checkout_handler(pre_checkout_query: PreCheckoutQuery):
-    await bot.answer_pre_checkout_query(pre_checkout_query.id, ok=True)
+    checked=safe_economy.validate_payment(sys.modules[__name__],pre_checkout_query.invoice_payload,
+        pre_checkout_query.from_user.id,pre_checkout_query.currency,pre_checkout_query.total_amount)
+    await bot.answer_pre_checkout_query(pre_checkout_query.id,ok=bool(checked),
+        error_message=None if checked else "Параметры платежа не совпадают с выбранным пакетом.")
 
 
 @dp.message(F.successful_payment)
 async def successful_payment_handler(message: Message):
-
-    payload = message.successful_payment.invoice_payload
-    parts = payload.split(":")
-
-    if len(parts) != 3:
-        return
-
-    kind, amount_text, user_id_text = parts
-
     try:
-        amount = int(amount_text)
-        user_id = int(user_id_text)
+        await safe_economy.credit_payment(sys.modules[__name__],message.from_user.id,message.from_user.full_name,message.successful_payment)
     except ValueError:
+        logging.getLogger("mafia.runtime").exception("Payment validation failed: user=%s",message.from_user.id)
+        await localized_message_answer(message,"❌ Не удалось подтвердить платёж. Напиши владельцу через /issue.")
         return
-
-    profile = get_user(user_id, message.from_user.full_name)
-
-    if kind == "diamond":
-        profile["diamonds"] += amount
-    elif kind == "money":
-        profile["money"] += amount
-
-    await save_users()
-
-    await localized_message_answer(message, 
-        profile_text(user_id),
-        reply_markup=profile_keyboard(user_id),
-        parse_mode="HTML",
-    )
+    await localized_message_answer(message,profile_text(message.from_user.id),reply_markup=profile_keyboard(message.from_user.id),parse_mode="HTML")
 
 
 # =========================================================
@@ -3693,6 +3744,10 @@ async def start_real_game(chat_id):
         return
 
     game = games[chat_id]
+    if game.get("started") or game.get("phase") != "lobby":
+        return
+    game.setdefault("game_id", os.urandom(16).hex())
+    await runtime.checkpoint(chat_id, game)
     if not await owner.rental_active(chat_id):
         await admin_ui.rental_card(sys.modules[__name__], chat_id)
         return
@@ -3719,6 +3774,7 @@ async def start_real_game(chat_id):
     await cancel_timer(game)
     player_items = list(game["players"].items())
 
+    game["settings"] = copy.deepcopy(get_chat_settings(chat_id))
     cfg = game_cfg(game)
     roles = get_roles(len(player_items), cfg)
     random.shuffle(roles)
@@ -3735,33 +3791,38 @@ async def start_real_game(chat_id):
         player["inactive_cycles"] = 0
         player["cycle_active"] = False
 
-    for player_id, player in player_items:
+    async with owner.ECONOMY_LOCK:
+        active_role_buyers = set()
+        game["start_inventory_spent"] = {}
+        for player_id, player in player_items:
 
-        profile = get_user(player_id, player["name"])
+            profile = get_user(player_id, player["name"])
 
-        if not cfg.get("buffs", True) or profile.get("active_role", 0) <= 0:
-            continue
+            if not cfg.get("buffs", True) or profile.get("active_role", 0) <= 0:
+                continue
 
-        if player["role"] == ROLE_TOWNIE:
+            if player["role"] == ROLE_TOWNIE:
 
-            others = [
-                (pid, p) for pid, p in player_items
-                if pid != player_id and p["role"] != ROLE_TOWNIE
-            ]
+                others = [
+                    (pid, p) for pid, p in player_items
+                    if pid != player_id and p["role"] != ROLE_TOWNIE and pid not in active_role_buyers
+                ]
 
-            if others:
-                swap_id, swap_player = random.choice(others)
-                player["role"], swap_player["role"] = (
-                    swap_player["role"],
-                    player["role"],
-                )
+                if others:
+                    swap_id, swap_player = random.choice(others)
+                    player["role"], swap_player["role"] = (
+                        swap_player["role"],
+                        player["role"],
+                    )
 
-        profile["active_role"] -= 1
+            active_role_buyers.add(player_id)
+            if player["role"] != ROLE_TOWNIE:
+                game["start_inventory_spent"][player_id] = 1
 
-    game["commissioner_was_assigned"] = any(
-        p.get("role") == ROLE_DETECTIVE for p in game["players"].values()
-    )
-    await save_users()
+        game["commissioner_was_assigned"] = any(
+            p.get("role") == ROLE_DETECTIVE for p in game["players"].values()
+        )
+        await safe_economy.consume_start(sys.modules[__name__],game)
 
     game["started"] = True
     game["phase"] = "starting"
@@ -3863,8 +3924,13 @@ async def start_real_game(chat_id):
                 parse_mode="HTML",
             )
         except Exception as exc:
-            print(f"[ROLE DELIVERY] user={player_id}: {exc!r}")
-    await run_limited(list(game["players"].items()), send_role)
+            print(f"[ROLE DELIVERY] user={player_id}: {type(exc).__name__}")
+            return False
+        return True
+    delivery = await run_limited(list(game["players"].items()), send_role)
+    if any(item is not True for item in delivery):
+        await runtime.abort(chat_id, "role delivery failed")
+        return
 
     # Mafia and Don see the whole family.
     mafia_members = [
@@ -3890,6 +3956,8 @@ async def start_real_game(chat_id):
 
     await asyncio.sleep(2)
 
+    game["play_started"] = True
+    await runtime.checkpoint(chat_id,game)
     await night_phase(chat_id)
 
 
@@ -4176,9 +4244,9 @@ async def send_all_night_prompts(chat_id, game, round_id):
             if action == "detective":
                 lang = game_lang(game)
                 question = {
-                    "kk": "🕵🏻 КОМИССАР КАТТАНИ\\n\\nБүгін түнде не істейсің?",
-                    "ru": "🕵🏻 КОМИССАР КАТТАНИ\\n\\nЧто ты сделаешь этой ночью?",
-                    "en": "🕵🏻 COMMISSIONER\\n\\nWhat will you do tonight?",
+                    "kk": "🕵🏻 КОМИССАР КАТТАНИ\n\nБүгін түнде не істейсің?",
+                    "ru": "🕵🏻 КОМИССАР КАТТАНИ\n\nЧто ты сделаешь этой ночью?",
+                    "en": "🕵🏻 COMMISSIONER\n\nWhat will you do tonight?",
                 }.get(lang)
                 if question is None:
                     question = await auto_translate("What will you do tonight?", lang)
@@ -4189,7 +4257,7 @@ async def send_all_night_prompts(chat_id, game, round_id):
                 targets = action_targets(game, action, actor_id)
                 if not targets:
                     game["night_actions"][action][actor_id] = None
-                    await bot.send_message(actor_id, f"{title}\\n\\nНет доступных целей.")
+                    await bot.send_message(actor_id, f"{title}\n\nНет доступных целей.")
                     return
                 msg = await bot.send_message(
                     actor_id, await night_dm_prompt(game, action),
@@ -4208,6 +4276,7 @@ async def send_all_night_prompts(chat_id, game, round_id):
         except Exception as exc:
             print(f"[NIGHT DM] chat={chat_id} actor={actor_id} action={action}: {exc!r}")
             game["night_actions"][action][actor_id] = None
+            game["night_delivery_failed"] = True
 
     await run_limited(jobs, send_action)
 
@@ -4218,59 +4287,60 @@ async def night_timeout(chat_id, round_id, seconds):
         await asyncio.sleep(seconds)
     except asyncio.CancelledError:
         return
-    game = games.get(chat_id)
-    if (not game or game.get("phase") != "night"
-            or game.get("round_id") != round_id or game.get("night_closing")):
-        return
-    game["night_closing"] = True
+    async with runtime.lock(chat_id):
+        game = games.get(chat_id)
+        if (not game or game.get("phase") != "night"
+                or game.get("round_id") != round_id or game.get("night_closing")):
+            return
+        game["night_closing"] = True
 
-    # Report missing choices without changing the night resolution rules.
-    missed = [
-        (action, actor_id)
-        for action in NIGHT_ACTION_ORDER
-        for actor_id in expected_actors(game, action)
-        if actor_id not in game["night_actions"].get(action, {})
-    ]
-    if missed:
-        await run_limited(
-            missed,
-            lambda item: report_private_night_event(
-                game, chat_id, item[1], item[0], (), "timeout"
-            ),
-        )
+        # Report missing choices without changing the night resolution rules.
+        missed = [
+            (action, actor_id)
+            for action in NIGHT_ACTION_ORDER
+            for actor_id in expected_actors(game, action)
+            if actor_id not in game["night_actions"].get(action, {})
+        ]
+        if missed:
+            await run_limited(
+                missed,
+                lambda item: report_private_night_event(
+                    game, chat_id, item[1], item[0], (), "timeout"
+                ),
+            )
 
-    # The Mafia/Don announcement is deliberately the last night-role notice.
-    if game["night_actions"]["mafia"] and any(
-        target is not None for target in game["night_actions"]["mafia"].values()
-    ):
-        await announce_night_action(chat_id, game, "mafia")
+        # The Mafia/Don announcement is deliberately the last night-role notice.
+        if game["night_actions"]["mafia"] and any(
+            target is not None for target in game["night_actions"]["mafia"].values()
+        ):
+            await announce_night_action(chat_id, game, "mafia")
 
-    don_ids = [
-        pid for pid in expected_actors(game, "mafia")
-        if game["players"][pid].get("role") == ROLE_DON
-    ]
-    if don_ids and all(
-        game["night_actions"]["mafia"].get(pid) is None for pid in don_ids
-    ):
-        lang = game_lang(game)
-        text = {
-            "kk": "🚫 🤵🏻 Дон бүгінгі шайқасқа қатысқысы келмеді.",
-            "ru": "🚫 🤵🏻 Дон не хочет участвовать в наших баталиях.",
-            "en": "🚫 🤵🏻 The Don chose not to take part tonight.",
-        }.get(lang)
-        if text is None:
-            text = await auto_translate("The Don chose not to take part tonight.", lang)
-        try:
-            await bot.send_message(chat_id, text)
-        except Exception as exc:
-            print(f"[DON INACTIVITY NOTICE] {exc!r}")
+        don_ids = [
+            pid for pid in expected_actors(game, "mafia")
+            if game["players"][pid].get("role") == ROLE_DON
+        ]
+        if don_ids and all(
+            game["night_actions"]["mafia"].get(pid) is None for pid in don_ids
+        ):
+            lang = game_lang(game)
+            text = {
+                "kk": "🚫 🤵🏻 Дон бүгінгі шайқасқа қатысқысы келмеді.",
+                "ru": "🚫 🤵🏻 Дон не хочет участвовать в наших баталиях.",
+                "en": "🚫 🤵🏻 The Don chose not to take part tonight.",
+            }.get(lang)
+            if text is None:
+                text = await auto_translate("The Don chose not to take part tonight.", lang)
+            try:
+                await bot.send_message(chat_id, text)
+            except Exception as exc:
+                print(f"[DON INACTIVITY NOTICE] {exc!r}")
 
-    await resolve_night(chat_id)
+        await resolve_night(chat_id)
 
 
 async def night_phase(chat_id):
     game = games.get(chat_id)
-    if game is None:
+    if game is None or game.get("phase") == "night":
         return
     if not alive_players(game):
         await check_winner(chat_id)
@@ -4300,7 +4370,9 @@ async def night_phase(chat_id):
     game["detective_modes"] = {}
     game["journalist_first"] = {}
     game["night_announced"] = set()
+    game["mafia_ballot_messages"] = {}
 
+    await runtime.checkpoint(chat_id, game)
     await apply_night_mutes(chat_id, game)
     await send_night_banner(chat_id, game)
     if (games.get(chat_id) is not game or game.get("phase") != "night"
@@ -4308,7 +4380,11 @@ async def night_phase(chat_id):
         return
 
     # All roles receive choices now, not one after another.
+    game["night_delivery_failed"] = False
     await send_all_night_prompts(chat_id, game, round_id)
+    if game.get("night_delivery_failed"):
+        await runtime.abort(chat_id, "night menu delivery failed")
+        return
     if (games.get(chat_id) is not game or game.get("phase") != "night"
             or game.get("round_id") != round_id):
         return
@@ -4317,6 +4393,7 @@ async def night_phase(chat_id):
     await send_alive_roster(chat_id, game, seconds)
     # Do NOT resolve early when everyone has selected. The whole night lasts
     # exactly one configured night interval, not N intervals per role.
+    game["night_deadline"] = time.time()+seconds
     start_timer(game, night_timeout(chat_id, round_id, seconds))
 
 
@@ -4346,6 +4423,9 @@ async def detective_mode_action(callback: CallbackQuery):
         return
     if (game.get("night_closing")
             or not prompt_is_current(game, callback.message, "night")):
+        await reject_expired_choice(callback, game)
+        return
+    if time.time() > game.get("night_deadline", float("inf")):
         await reject_expired_choice(callback, game)
         return
     player = game["players"].get(user_id)
@@ -4402,6 +4482,9 @@ async def night_action(callback: CallbackQuery):
         return
 
     if not prompt_is_current(game, callback.message, "night"):
+        await reject_expired_choice(callback, game)
+        return
+    if time.time() > game.get("night_deadline", float("inf")):
         await reject_expired_choice(callback, game)
         return
     player = game["players"].get(user_id)
@@ -4477,7 +4560,7 @@ async def night_action(callback: CallbackQuery):
         await report_private_night_event(game, game_chat_id, user_id, action, (first, target_id))
         mark_player_active(game, user_id)
         complete_phase_prompt(game, callback.message)
-        await announce_night_action(game_chat_id, game, "journalist")
+        runtime.phase_notification(game_chat_id, announce_night_action(game_chat_id, game, "journalist"))
         first_name = get_name(game, first)
         await safe_edit_message(callback.message, f"📰 ПАРА ВЫБРАНА\n\n{first_name} ↔ {target['name']}")
         await localized_callback_answer(callback, "✅ Действие принято.")
@@ -4496,7 +4579,7 @@ async def night_action(callback: CallbackQuery):
     mark_player_active(game, user_id)
     complete_phase_prompt(game, callback.message)
     if action != "mafia":
-        await announce_night_action(game_chat_id, game, action)
+        runtime.phase_notification(game_chat_id, announce_night_action(game_chat_id, game, action))
 
     if action == "mafia":
         await safe_edit_message(
@@ -4505,15 +4588,7 @@ async def night_action(callback: CallbackQuery):
             f"Ты выбрал {stable_player_label(game, target_id)}",
             parse_mode="HTML",
         )
-        voter_role = "Дон" if player.get("role") == ROLE_DON else "Мафия"
-        vote_line = f"{voter_role} {player['name']} проголосовал за {target['name']}"
-        for mafia_id in expected_actors(game, "mafia"):
-            if mafia_id == user_id:
-                continue
-            try:
-                await bot.send_message(mafia_id, vote_line)
-            except Exception:
-                pass
+        runtime.schedule_mafia(game_chat_id)
     elif action == "bodyguard":
         # Keep selection and confirmation as two distinct Telegram messages.
         try:
@@ -4569,7 +4644,7 @@ def _choose_mafia_target(game, na, blocked_ids):
         target_player = game["players"].get(target_id)
         if not target_player or not target_player.get("alive"):
             continue
-        if is_mafia_role(target_player.get("role")):
+        if is_mafia_role(target_player.get("role")) and not game_cfg(game).get("friendly_fire", False):
             continue
 
         is_don = mafia.get("role") == ROLE_DON
@@ -4616,47 +4691,192 @@ async def resolve_night(chat_id):
     record_night_participation(game)
     await cancel_timer(game)
     game["phase"] = "resolving"
+    await runtime.cancel_phase_notifications(chat_id)
     await close_phase_prompts(game, "night")
     na = game["night_actions"]
 
-    # First determine whether a Hooker is herself a direct victim. If she is,
-    # her visit does not block anyone that night.
-    raw_mafia_target, _ = _choose_mafia_target(game, na, set())
-    raw_maniac_targets = {
-        na.get("maniac", {}).get(mid)
-        for mid in expected_actors(game, "maniac")
-        if na.get("maniac", {}).get(mid)
-    }
-    raw_commissioner_shots = set()
-    for did in expected_actors(game, "detective"):
-        if game.get("detective_modes", {}).get(did, "check") == "shoot":
+    combat_notices=[]
+    # One short wallet transaction section keeps previews and consumables consistent
+    # when the same person participates in more than one group. No Telegram IO here.
+    async with owner.ECONOMY_LOCK:
+        valid_hooker_visits = night_rules.effective_hooker_visits(
+            game, na, _choose_mafia_target, game_cfg(game), {uid:users.get(uid,{}) for uid in game["players"]})
+        blocked_ids = set(valid_hooker_visits.values())
+
+        mafia_target_id, mafia_executor_id = _choose_mafia_target(game, na, blocked_ids)
+
+        # TrueMafia: the Don executes the family verdict. If a surviving Hooker successfully
+        # blocks the Don, the mafia killing action is cancelled for the whole family.
+        alive_don_id = next((pid for pid, p in game["players"].items() if p.get("alive") and p.get("role") == ROLE_DON), None)
+        if alive_don_id in blocked_ids:
+            mafia_target_id = None
+            mafia_executor_id = None
+
+        doctor_target_id = None
+        doctor_id = None
+        for did in expected_actors(game, "doctor"):
+            if did in blocked_ids:
+                continue
+            tid = na.get("doctor", {}).get(did)
+            if tid:
+                doctor_id, doctor_target_id = did, tid
+                if tid == did:
+                    game["players"][did]["self_heal_used"] = True
+                break
+
+        maniac_target_id = None
+        maniac_id = None
+        for mid in expected_actors(game, "maniac"):
+            if mid in blocked_ids:
+                continue
+            tid = na.get("maniac", {}).get(mid)
+            if tid:
+                maniac_id, maniac_target_id = mid, tid
+                break
+
+        detective_id = None
+        detective_target_id = None
+        detective_mode = None
+        for did in expected_actors(game, "detective"):
+            if did in blocked_ids:
+                continue
             tid = na.get("detective", {}).get(did)
             if tid:
-                raw_commissioner_shots.add(tid)
-    direct_victims = set(raw_maniac_targets) | raw_commissioner_shots
-    if raw_mafia_target:
-        direct_victims.add(raw_mafia_target)
+                detective_id = did
+                detective_target_id = tid
+                detective_mode = game.get("detective_modes", {}).get(did, "check")
+                break
 
-    blocked_ids = set()
-    valid_hooker_visits = {}
-    for hid in expected_actors(game, "hooker"):
-        tid = na.get("hooker", {}).get(hid)
-        if not tid:
-            continue
-        if hid in direct_victims:
-            continue
-        valid_hooker_visits[hid] = tid
-        blocked_ids.add(tid)
 
-    mafia_target_id, mafia_executor_id = _choose_mafia_target(game, na, blocked_ids)
+        lawyer_id = None
+        lawyer_target_id = None
+        for lid in expected_actors(game, "lawyer"):
+            if lid in blocked_ids:
+                continue
+            tid = na.get("lawyer", {}).get(lid)
+            if tid:
+                lawyer_id, lawyer_target_id = lid, tid
+                break
+        game["lawyer_protect_target"] = lawyer_target_id
 
-    # TrueMafia: the Don executes the family verdict. If a surviving Hooker successfully
-    # blocks the Don, the mafia killing action is cancelled for the whole family.
-    alive_don_id = next((pid for pid, p in game["players"].items() if p.get("alive") and p.get("role") == ROLE_DON), None)
-    if alive_don_id in blocked_ids:
-        mafia_target_id = None
-        mafia_executor_id = None
+        guard_id = None
+        guard_target_id = None
+        for bid in expected_actors(game, "bodyguard"):
+            if bid in blocked_ids:
+                continue
+            tid = na.get("bodyguard", {}).get(bid)
+            if tid and tid != bid:
+                guard_id, guard_target_id = bid, tid
+                break
 
+        attacks = []
+        if mafia_target_id:
+            attacks.append(("mafia", mafia_target_id))
+        if maniac_target_id:
+            attacks.append(("maniac", maniac_target_id))
+        if detective_mode == "shoot" and detective_target_id:
+            attacks.append(("commissioner", detective_target_id))
+
+        # Build the visit map for Hobo. Mafia has one actual executor; roles are never revealed.
+        visits = {}
+        def add_visit(actor_id, target_id):
+            if actor_id and target_id and actor_id != target_id:
+                visits.setdefault(target_id, []).append(actor_id)
+        add_visit(mafia_executor_id, mafia_target_id)
+        add_visit(doctor_id, doctor_target_id)
+        if detective_id and detective_target_id:
+            add_visit(detective_id, detective_target_id)
+        add_visit(maniac_id, maniac_target_id)
+        for hid, tid in valid_hooker_visits.items():
+            add_visit(hid, tid)
+        add_visit(lawyer_id, lawyer_target_id)
+        add_visit(guard_id, guard_target_id)
+        for jid in expected_actors(game, "journalist"):
+            if jid in blocked_ids:
+                continue
+            pair = na.get("journalist", {}).get(jid)
+            if isinstance(pair, (tuple, list)) and len(pair) == 2:
+                add_visit(jid, pair[0]); add_visit(jid, pair[1])
+
+        killed_this_night = []
+        death_sources = {}
+        attack_counts = {}
+        for source, tid in attacks:
+            attack_counts[tid] = attack_counts.get(tid, 0) + 1
+
+        guard_protected_targets = set()
+        guard_was_alive = bool(guard_id and game["players"].get(guard_id, {}).get("alive"))
+        doctor_saved_targets = set()
+        kamikaze_revenge = []
+        for source, original_target_id in attacks:
+            target_id = original_target_id
+            if guard_was_alive and guard_target_id == original_target_id:
+                # The client's EVERY bullet is intercepted, even simultaneous shots.
+                # The Bodyguard sacrifices themselves; ordinary shields/healing do
+                # not prevent the explicitly requested sacrifice mechanic.
+                guard_protected_targets.add(original_target_id)
+                guard = game["players"][guard_id]
+                guard["alive"] = False
+                if guard not in killed_this_night:
+                    killed_this_night.append(guard)
+                    death_sources[guard_id] = "bodyguard"
+                continue
+            target = game["players"].get(target_id)
+            if not target or not target.get("alive"):
+                continue
+
+
+            saved = False
+            target_profile = get_user(target_id, target["name"])
+
+            # TrueMafia: purchased Protection is consumed by the bullet before the Doctor can matter.
+            if (
+                game_cfg(game).get("buffs", True)
+                and not target.get("shield_used", False)
+                and target_profile.get("protection", 0) > 0
+            ):
+                await safe_economy.adjust_locked(sys.modules[__name__],target_id,protection=-1)
+                target["shield_used"] = True
+                saved = True
+                combat_notices.append((target_id,"🛡 ЗАЩИТА СРАБОТАЛА!\n\nЗащита приняла удар на себя. (Защита: -1)"))
+
+            if not saved and doctor_target_id == target_id:
+                saved = True
+                doctor_saved_targets.add(target_id)
+
+            # Configurable project approximation, NOT an officially verified TrueMafia
+            # survival probability. Defaults to 50%, independently on each attack.
+            if not saved and target.get("role") == ROLE_LUCKY:
+                chance = max(0.0, min(1.0, float(game_cfg(game).get("lucky_survival_chance", 0.5))))
+                if random.random() < chance:
+                    saved = True
+                    combat_notices.append((target_id,"🤞 Тебе повезло! Ты пережил нападение."))
+
+            if saved:
+                continue
+
+            target["alive"] = False
+            if target not in killed_this_night:
+                killed_this_night.append(target)
+            death_sources[target_id] = source
+            if target.get("role") == ROLE_KAMIKAZE:
+                # A KAMIKAZE shot at night explodes automatically. In particular,
+                # a Commissioner shooting Kamikaze dies in the same night.
+                shooter = {"mafia": mafia_executor_id, "maniac": maniac_id,
+                           "commissioner": detective_id}.get(source)
+                if shooter and shooter != target_id:
+                    kamikaze_revenge.append((target_id, shooter))
+
+        for kamikaze_id, shooter_id in kamikaze_revenge:
+            shooter = game["players"].get(shooter_id)
+            if shooter and shooter.get("alive"):
+                shooter["alive"] = False
+                killed_this_night.append(shooter)
+                death_sources[shooter_id] = "kamikaze"
+
+    for recipient,notice in combat_notices:
+        try:await send_localized_message(recipient,notice)
+        except Exception:logging.getLogger("mafia.runtime").exception("Combat notice failed: user=%s",recipient)
     if mafia_target_id:
         mafia_target_player = game["players"].get(mafia_target_id)
         if mafia_target_player:
@@ -4670,175 +4890,6 @@ async def resolve_night(chat_id):
                 except Exception:
                     pass
 
-
-    doctor_target_id = None
-    doctor_id = None
-    for did in expected_actors(game, "doctor"):
-        if did in blocked_ids:
-            continue
-        tid = na.get("doctor", {}).get(did)
-        if tid:
-            doctor_id, doctor_target_id = did, tid
-            if tid == did:
-                game["players"][did]["self_heal_used"] = True
-            break
-
-    maniac_target_id = None
-    maniac_id = None
-    for mid in expected_actors(game, "maniac"):
-        if mid in blocked_ids:
-            continue
-        tid = na.get("maniac", {}).get(mid)
-        if tid:
-            maniac_id, maniac_target_id = mid, tid
-            break
-
-    detective_id = None
-    detective_target_id = None
-    detective_mode = None
-    for did in expected_actors(game, "detective"):
-        if did in blocked_ids:
-            continue
-        tid = na.get("detective", {}).get(did)
-        if tid:
-            detective_id = did
-            detective_target_id = tid
-            detective_mode = game.get("detective_modes", {}).get(did, "check")
-            break
-
-
-    lawyer_id = None
-    lawyer_target_id = None
-    for lid in expected_actors(game, "lawyer"):
-        if lid in blocked_ids:
-            continue
-        tid = na.get("lawyer", {}).get(lid)
-        if tid:
-            lawyer_id, lawyer_target_id = lid, tid
-            break
-    game["lawyer_protect_target"] = lawyer_target_id
-
-    guard_id = None
-    guard_target_id = None
-    for bid in expected_actors(game, "bodyguard"):
-        if bid in blocked_ids:
-            continue
-        tid = na.get("bodyguard", {}).get(bid)
-        if tid and tid != bid:
-            guard_id, guard_target_id = bid, tid
-            break
-
-    attacks = []
-    if mafia_target_id:
-        attacks.append(("mafia", mafia_target_id))
-    if maniac_target_id:
-        attacks.append(("maniac", maniac_target_id))
-    if detective_mode == "shoot" and detective_target_id:
-        attacks.append(("commissioner", detective_target_id))
-
-    # Build the visit map for Hobo. Mafia has one actual executor; roles are never revealed.
-    visits = {}
-    def add_visit(actor_id, target_id):
-        if actor_id and target_id and actor_id != target_id:
-            visits.setdefault(target_id, []).append(actor_id)
-    add_visit(mafia_executor_id, mafia_target_id)
-    add_visit(doctor_id, doctor_target_id)
-    if detective_id and detective_target_id:
-        add_visit(detective_id, detective_target_id)
-    add_visit(maniac_id, maniac_target_id)
-    for hid, tid in valid_hooker_visits.items():
-        add_visit(hid, tid)
-    add_visit(lawyer_id, lawyer_target_id)
-    add_visit(guard_id, guard_target_id)
-    for jid in expected_actors(game, "journalist"):
-        if jid in blocked_ids:
-            continue
-        pair = na.get("journalist", {}).get(jid)
-        if isinstance(pair, (tuple, list)) and len(pair) == 2:
-            add_visit(jid, pair[0]); add_visit(jid, pair[1])
-
-    killed_this_night = []
-    death_sources = {}
-    attack_counts = {}
-    for source, tid in attacks:
-        attack_counts[tid] = attack_counts.get(tid, 0) + 1
-
-    guard_protected_targets = set()
-    guard_was_alive = bool(guard_id and game["players"].get(guard_id, {}).get("alive"))
-    doctor_saved_targets = set()
-    kamikaze_revenge = []
-    for source, original_target_id in attacks:
-        target_id = original_target_id
-        if guard_was_alive and guard_target_id == original_target_id:
-            # The client's EVERY bullet is intercepted, even simultaneous shots.
-            # The Bodyguard sacrifices themselves; ordinary shields/healing do
-            # not prevent the explicitly requested sacrifice mechanic.
-            guard_protected_targets.add(original_target_id)
-            guard = game["players"][guard_id]
-            guard["alive"] = False
-            if guard not in killed_this_night:
-                killed_this_night.append(guard)
-                death_sources[guard_id] = "bodyguard"
-            continue
-        target = game["players"].get(target_id)
-        if not target or not target.get("alive"):
-            continue
-
-
-        saved = False
-        target_profile = get_user(target_id, target["name"])
-
-        # TrueMafia: purchased Protection is consumed by the bullet before the Doctor can matter.
-        if (
-            game_cfg(game).get("buffs", True)
-            and not target.get("shield_used", False)
-            and target_profile.get("protection", 0) > 0
-        ):
-            target_profile["protection"] -= 1
-            target["shield_used"] = True
-            await save_users()
-            saved = True
-            try:
-                await send_localized_message(target_id, "🛡 ЗАЩИТА СРАБОТАЛА!\n\nЗащита приняла удар на себя. (Защита: -1)")
-            except Exception:
-                pass
-
-        if not saved and doctor_target_id == target_id:
-            saved = True
-            doctor_saved_targets.add(target_id)
-
-        # Configurable project approximation, NOT an officially verified TrueMafia
-        # survival probability. Defaults to 50%, independently on each attack.
-        if not saved and target.get("role") == ROLE_LUCKY:
-            chance = max(0.0, min(1.0, float(game_cfg(game).get("lucky_survival_chance", 0.5))))
-            if random.random() < chance:
-                saved = True
-                try:
-                    await bot.send_message(target_id, "🤞 Тебе повезло! Ты пережил нападение.")
-                except Exception:
-                    pass
-
-        if saved:
-            continue
-
-        target["alive"] = False
-        if target not in killed_this_night:
-            killed_this_night.append(target)
-        death_sources[target_id] = source
-        if target.get("role") == ROLE_KAMIKAZE:
-            # A KAMIKAZE shot at night explodes automatically. In particular,
-            # a Commissioner shooting Kamikaze dies in the same night.
-            shooter = {"mafia": mafia_executor_id, "maniac": maniac_id,
-                       "commissioner": detective_id}.get(source)
-            if shooter and shooter != target_id:
-                kamikaze_revenge.append((target_id, shooter))
-
-    for kamikaze_id, shooter_id in kamikaze_revenge:
-        shooter = game["players"].get(shooter_id)
-        if shooter and shooter.get("alive"):
-            shooter["alive"] = False
-            killed_this_night.append(shooter)
-            death_sources[shooter_id] = "kamikaze"
 
     # Separate private bubbles for the Doctor's visit vs a successful save.
     # A visit alone must never be described as a successful rescue.
@@ -4896,11 +4947,9 @@ async def resolve_night(chat_id):
                 not masked
                 and game_cfg(game).get("buffs", True)
                 and not target.get("documents_used", False)
-                and target_profile.get("documents", 0) > 0
+                and await safe_economy.try_consume(sys.modules[__name__],detective_target_id,"documents")
             ):
-                target_profile["documents"] -= 1
                 target["documents_used"] = True
-                await save_users()
                 if target.get("role") == ROLE_SUICIDE:
                     result = ROLE_NAMES.get(ROLE_MAFIA, "Мафия")
                 else:
@@ -4997,10 +5046,8 @@ async def resolve_night(chat_id):
                 if not target or tid == lawyer_target_id:
                     continue
                 profile = get_user(tid, target["name"])
-                if not target.get("documents_used", False) and profile.get("documents", 0) > 0:
-                    profile["documents"] -= 1
+                if not target.get("documents_used", False) and await safe_economy.try_consume(sys.modules[__name__],tid,"documents"):
                     target["documents_used"] = True
-                    await save_users()
                     masked_by_docs.add(tid)
         team_a = "town" if a in masked_by_docs else _apparent_team(game, a, lawyer_target_id)
         team_b = "town" if b in masked_by_docs else _apparent_team(game, b, lawyer_target_id)
@@ -5033,6 +5080,17 @@ async def resolve_night(chat_id):
             if game_cfg(game).get("mute_hooker", True):
                 await set_member_muted(chat_id, tid, True)
     game["hooked_day"] = hooked_day
+
+    if game_cfg(game).get("show_targets", False):
+        lines=[]
+        for action,choices in na.items():
+            for actor_id,target in choices.items():
+                if actor_id in blocked_ids or not target:
+                    continue
+                targets = target if isinstance(target,(tuple,list)) else (target,)
+                lines.append(f"{mention(actor_id,stable_player_label(game,actor_id))} → " + ", ".join(mention(tid,stable_player_label(game,tid)) for tid in targets if tid in game["players"]))
+        if lines:
+            await bot.send_message(chat_id,"🎯\n"+"\n".join(lines),parse_mode="HTML")
 
     game["night_deaths"] = killed_this_night
     game["night_death_sources"] = death_sources
@@ -5245,18 +5303,19 @@ async def discussion_timer(chat_id, round_id):
     except asyncio.CancelledError:
         return
 
-    if chat_id not in games:
-        return
+    async with runtime.lock(chat_id):
+        if chat_id not in games:
+            return
 
-    game = games[chat_id]
+        game = games[chat_id]
 
-    if game["phase"] != "discussion":
-        return
+        if game["phase"] != "discussion":
+            return
 
-    if game["round_id"] != round_id:
-        return
+        if game["round_id"] != round_id:
+            return
 
-    await voting_phase(chat_id)
+        await voting_phase(chat_id)
 
 
 # =========================================================
@@ -5287,17 +5346,20 @@ async def voting_phase(chat_id):
         return
 
     game = games[chat_id]
+    if game.get("phase") == "voting":
+        return
     await cancel_timer(game)
     game["phase"] = "voting"
     game["round_id"] += 1
     current_round = game["round_id"]
     game["votes"] = {}
+    game["voting_delivery_failed"] = False
     # One short translation at phase start, never per vote callback.
     game["public_vote_phrase"] = await prepare_public_vote_phrase(game)
 
     voting_seconds = int(game_cfg(game)["timings"].get("voting", VOTING_TIME))
 
-    start_timer(game, voting_timeout(chat_id, current_round))
+    game["public_votes_message_id"] = None
 
     voting_builder = InlineKeyboardBuilder()
     if BOT_USERNAME:
@@ -5324,8 +5386,14 @@ async def voting_phase(chat_id):
             if game.get("phase") != "voting" or game.get("round_id") != current_round:
                 await close_phase_prompts(game, "voting")
         except Exception as exc:
-            print(f"[VOTING] Failed to send private vote menu to {voter_id}: {exc}")
-    await run_limited(list(game["players"].items()), send_voting_menu)
+            game["voting_delivery_failed"] = True
+            print(f"[VOTING DELIVERY] user={voter_id}: {type(exc).__name__}")
+    delivered = await run_limited(list(game["players"].items()), send_voting_menu)
+    if game.get("voting_delivery_failed"):
+        await runtime.abort(chat_id, "voting menu delivery failed")
+        return
+    game["voting_deadline"] = time.time()+voting_seconds
+    start_timer(game, voting_timeout(chat_id, current_round))
 
 
 # This cache contains only the fixed sentence fragment, NEVER player names.
@@ -5400,6 +5468,9 @@ async def vote_player(callback: CallbackQuery):
     if not prompt_is_current(game, callback.message, "voting"):
         await reject_expired_choice(callback, game)
         return
+    if time.time() > game.get("voting_deadline", float("inf")):
+        await reject_expired_choice(callback, game)
+        return
     player = game["players"].get(user_id)
     if player and callback.from_user:
         # Restore the authoritative Telegram name on every vote.
@@ -5450,25 +5521,8 @@ async def vote_player(callback: CallbackQuery):
         f"✅ Голос принят.\n\nТвой выбор: {stable_player_label(game, target_id)}",
     )
 
-    # Display each accepted vote in the group exactly once. Mentions carry
-    # real Telegram user IDs, while the visible text is the real nickname.
-    voter_link = mention(user_id, stable_player_label(game, user_id))
-    target_link = mention(target_id, stable_player_label(game, target_id))
-    lang = game_lang(game)
-    if lang == "kk":
-        public_vote = f"{voter_link} өз дауысын {target_link} үшін берді"
-    else:
-        phrase = game.get("public_vote_phrase") or PUBLIC_VOTE_PHRASE_CACHE.get(lang, "voted for")
-        public_vote = f"{voter_link} {esc(phrase)} {target_link}"
-
-    # Bypass the machine translator: it can corrupt player names and HTML.
-    try:
-        await bot.send_message(
-            game_chat_id, public_vote, parse_mode="HTML",
-            disable_web_page_preview=True,
-        )
-    except Exception as exc:
-        print(f"[PUBLIC VOTE] {exc!r}")
+    if not game_cfg(game).get("secret_voting", False):
+        runtime.schedule_votes(game_chat_id)
     await try_resolve_voting(game_chat_id)
 
 
@@ -5510,33 +5564,34 @@ async def voting_timeout(chat_id, round_id):
     except asyncio.CancelledError:
         return
 
-    if chat_id not in games:
-        return
+    async with runtime.lock(chat_id):
+        if chat_id not in games:
+            return
 
-    game = games[chat_id]
+        game = games[chat_id]
 
-    if game["phase"] != "voting":
-        return
+        if game["phase"] != "voting":
+            return
 
-    if game["round_id"] != round_id:
-        return
+        if game["round_id"] != round_id:
+            return
 
-    alive_ids = [pid for pid in alive_player_ids(game) if pid not in game.get("hooked_day", set())]
+        alive_ids = [pid for pid in alive_player_ids(game) if pid not in game.get("hooked_day", set())]
 
-    missing = [pid for pid in alive_ids if pid not in game["votes"]]
+        missing = [pid for pid in alive_ids if pid not in game["votes"]]
 
-    if missing:
-        lang = game_lang(game)
-        heading, footer = {
-            "ru": ("⏱️ Время голосования закончилось.", "Их голоса учитываться не будут."),
-            "kk": ("⏱️ Дауыс беру уақыты аяқталды.", "Олардың дауыстары есептелмейді."),
-            "en": ("⏱️ Voting has ended.", "Their votes will not be counted."),
-        }.get(lang, ("⏱️ Voting has ended.", "Their votes will not be counted."))
-        label = {"ru": "Не проголосовали", "kk": "Дауыс бермегендер", "en": "Did not vote"}.get(lang, "Did not vote")
-        names = "\n".join(f"• {mention(pid, stable_player_label(game, pid))}" for pid in missing)
-        await bot.send_message(chat_id, f"{heading}\n\n❌ {label}: {len(missing)}\n{names}\n\n{footer}", parse_mode="HTML")
+        if missing:
+            lang = game_lang(game)
+            heading, footer = {
+                "ru": ("⏱️ Время голосования закончилось.", "Их голоса учитываться не будут."),
+                "kk": ("⏱️ Дауыс беру уақыты аяқталды.", "Олардың дауыстары есептелмейді."),
+                "en": ("⏱️ Voting has ended.", "Their votes will not be counted."),
+            }.get(lang, ("⏱️ Voting has ended.", "Their votes will not be counted."))
+            label = {"ru": "Не проголосовали", "kk": "Дауыс бермегендер", "en": "Did not vote"}.get(lang, "Did not vote")
+            names = "\n".join(f"• {mention(pid, stable_player_label(game, pid))}" for pid in missing)
+            await bot.send_message(chat_id, f"{heading}\n\n❌ {label}: {len(missing)}\n{names}\n\n{footer}", parse_mode="HTML")
 
-    await resolve_voting(chat_id)
+        await resolve_voting(chat_id)
 
 
 # =========================================================
@@ -5550,10 +5605,12 @@ async def resolve_voting(chat_id):
     if game["phase"] != "voting":
         return
 
+    await runtime.cancel_publication(chat_id,"votes")
     await cancel_timer(game)
     game["phase"] = "resolving_vote"
     record_day_participation(game)
     await close_phase_prompts(game, "voting")
+    await runtime.publish_votes(chat_id, final=True)
 
     eligible = [pid for pid in alive_player_ids(game) if pid not in game.get("hooked_day", set())]
     skip_count = sum(1 for pid in eligible if game["votes"].get(pid) == 0)
@@ -5673,6 +5730,7 @@ async def start_execution_confirmation(chat_id, candidate_id, seconds):
     )
     game["execution_message_id"] = sent.message_id
     game["execution_question"] = question
+    game["confirmation_deadline"] = time.time()+seconds
     start_timer(game, execution_confirmation_timeout(chat_id, game["round_id"]))
 
 
@@ -5696,6 +5754,9 @@ async def execution_confirmation_vote(callback: CallbackQuery):
         lang = game_lang(game) if game else get_lang(callback.from_user.id)
         await callback.answer({"kk": "⏱ Дауыс беру аяқталды", "ru": "⏱ Голосование завершено", "en": "⏱ Voting is over"}.get(lang, "⏱ Voting closed"))
         return
+    if time.time() > game.get("confirmation_deadline",float("inf")):
+        await callback.answer("⏱ Голосование завершено",show_alert=True)
+        return
     uid = callback.from_user.id
     player = game["players"].get(uid)
     if not player or not player.get("alive") or uid in game.get("hooked_day", set()):
@@ -5708,10 +5769,7 @@ async def execution_confirmation_vote(callback: CallbackQuery):
     game["execution_votes"][uid] = choice
     mark_player_active(game, uid)
     await callback.answer({"kk": "Дауыс қабылданды", "ru": "Голос учтён", "en": "Vote counted"}.get(game_lang(game), "Vote counted"))
-    try:
-        await callback.message.edit_reply_markup(reply_markup=execution_confirmation_keyboard(game))
-    except Exception:
-        pass
+    runtime.schedule_confirmation(chat_id)
     eligible = [pid for pid in alive_player_ids(game) if pid not in game.get("hooked_day", set())]
     if all(pid in game["execution_votes"] for pid in eligible):
         await resolve_execution_confirmation(chat_id)
@@ -5725,12 +5783,13 @@ async def execution_confirmation_timeout(chat_id, round_id):
         await asyncio.sleep(int(game_cfg(game)["timings"].get("confirmation", 10) or 10))
     except asyncio.CancelledError:
         return
-    if chat_id not in games:
-        return
-    game = games[chat_id]
-    if game.get("phase") != "execution_confirmation" or game.get("round_id") != round_id:
-        return
-    await resolve_execution_confirmation(chat_id)
+    async with runtime.lock(chat_id):
+        if chat_id not in games:
+            return
+        game = games[chat_id]
+        if game.get("phase") != "execution_confirmation" or game.get("round_id") != round_id:
+            return
+        await resolve_execution_confirmation(chat_id)
 
 
 async def resolve_execution_confirmation(chat_id):
@@ -5740,6 +5799,7 @@ async def resolve_execution_confirmation(chat_id):
     if game.get("phase") != "execution_confirmation" or game.get("execution_resolution_started"):
         return
     game["execution_resolution_started"] = True
+    await runtime.cancel_publication(chat_id,"confirmation")
     await cancel_timer(game)
     mid = game.pop("execution_message_id", None)
     if mid:
@@ -5763,11 +5823,19 @@ async def resolve_execution_confirmation(chat_id):
     yes_votes = sum(1 for choice in votes.values() if choice == "yes")
     no_votes = sum(1 for choice in votes.values() if choice == "no")
 
-    if yes_votes <= no_votes:
+    eligible=[uid for uid in alive_player_ids(game) if uid not in game.get("hooked_day",set())]
+    percent=max(0,min(100,int(game_cfg(game).get("confirmation_quorum",0))))
+    quorum_required=(len(eligible)*percent+99)//100
+    quorum_ok=yes_votes+no_votes>=quorum_required
+    if yes_votes <= no_votes or not quorum_ok:
         game["phase"] = "resolving_vote"
         game["execution_candidate"] = None
         lang = game_lang(game)
         suffix = {"kk": "❌ Дарға асу тоқтатылды.", "ru": "❌ Казнь отменена.", "en": "❌ Execution cancelled."}.get(lang, "❌ Execution cancelled.")
+        if not quorum_ok:
+            suffix += "\n" + {"ru":f"Не набран кворум: {yes_votes+no_votes}/{quorum_required}.",
+                                 "kk":f"Кворум жиналмады: {yes_votes+no_votes}/{quorum_required}.",
+                                 "en":f"Quorum not met: {yes_votes+no_votes}/{quorum_required}."}.get(lang,f"Quorum: {yes_votes+no_votes}/{quorum_required}.")
         await bot.send_message(chat_id, f"⚖️ {yes_votes} 👍 | {no_votes} 👎\n\n{suffix}")
         await asyncio.sleep(2)
         await night_phase(chat_id)
@@ -5920,6 +5988,9 @@ async def kamikaze_choice(callback: CallbackQuery):
     if not prompt_is_current(game, callback.message, "kamikaze"):
         await reject_expired_choice(callback, game)
         return
+    if callback.from_user.id != game.get("pending_kamikaze"):
+        await localized_callback_answer(callback,"❌ Это действие тебе недоступно.",show_alert=True)
+        return
     target = game["players"].get(target_id)
     if not target or not target.get("alive"):
         await localized_callback_answer(callback, "❌ Этот игрок уже недоступен.", show_alert=True)
@@ -5935,12 +6006,13 @@ async def kamikaze_timeout(chat_id, round_id):
         await asyncio.sleep(15)
     except asyncio.CancelledError:
         return
-    if chat_id not in games:
-        return
-    game = games[chat_id]
-    if game.get("phase") != "kamikaze" or game.get("round_id") != round_id:
-        return
-    await finish_kamikaze_choice(chat_id, None)
+    async with runtime.lock(chat_id):
+        if chat_id not in games:
+            return
+        game = games[chat_id]
+        if game.get("phase") != "kamikaze" or game.get("round_id") != round_id:
+            return
+        await finish_kamikaze_choice(chat_id, None)
 
 
 async def finish_kamikaze_choice(chat_id, victim_id):
@@ -6096,10 +6168,7 @@ async def game_over(chat_id, title, description, winner_side=None):
             others.append(line)
 
         profile = get_user(player_id, player["name"])
-        if player_won:
-            profile["money"] += 50
-        else:
-            profile["money"] += 10
+        # Rewards are committed atomically below with a game/user receipt.
 
     lang = game_lang(game)
     headings = {
@@ -6121,13 +6190,9 @@ async def game_over(chat_id, title, description, winner_side=None):
         minutes, seconds = divmod(max(0, int(time.time() - started_at)), 60)
         text += f"\n\n<b>{duration_heading}</b> {minutes} {min_label} {seconds} {sec_label}"
 
-    # Weekly statistics are stored before the in-memory game is deleted.
-    try:
-        await record_game_results(chat_id, game, winner_side)
-    except Exception as e:
-        print(f"GAME RESULT SAVE ERROR: {e}")
-
-    await save_users()
+    game.setdefault("game_id",os.urandom(16).hex())
+    await runtime.checkpoint(chat_id,game)
+    await safe_economy.finish_awards(sys.modules[__name__],chat_id,game,winner_side)
     async def send_private_game_result(item):
         player_id, player = item
         role = player.get("role")
@@ -6156,6 +6221,8 @@ async def game_over(chat_id, title, description, winner_side=None):
     # fallback until a reviewed translation pack exists.
     await bot.send_message(chat_id, text, parse_mode="HTML")
     await run_limited(list(game["players"]), lambda pid: set_member_muted(chat_id, pid, False))
+    if game.get("managed_permissions"):
+        raise RuntimeError("Restriction cleanup incomplete")
     del games[chat_id]
 
 
@@ -6165,6 +6232,20 @@ async def game_over(chat_id, title, description, winner_side=None):
 
 @dp.message(Command("status"))
 async def status_command(message: Message):
+
+    if message.chat.type == "private":
+        found=[]
+        for cid,current in list(games.items()):
+            if message.from_user.id not in current.get("players",{}):
+                continue
+            try:
+                chat=await bot.get_chat(cid)
+                label=next_chat_link(cid,chat.title or str(cid),chat)
+            except Exception:
+                label=str(cid)
+            found.append(f"{label} — {esc(current.get('phase','?'))}")
+        await message.answer("\n".join(found) if found else "Сейчас ты не участвуешь в игре.",parse_mode="HTML",disable_web_page_preview=True)
+        return
 
     chat_id = message.chat.id
 
@@ -6225,6 +6306,9 @@ async def stop_game_command(message: Message):
         await run_limited(list(game["players"]), lambda pid: set_member_muted(message.chat.id, pid, False))
     else:
         await cleanup_registration_messages(message.chat.id, game)
+    if game.get("managed_permissions"):
+        raise RuntimeError("Restriction cleanup incomplete")
+    await runtime.checkpoint(message.chat.id,game,"finished")
     del games[message.chat.id]
     await localized_message_answer(message, "❌ Игра остановлена.")
 
@@ -6234,6 +6318,8 @@ async def leave_player_from_game(chat_id, user_id):
     game = games.get(chat_id)
     if not game or user_id not in game.get("players", {}):
         return "❌ Ты не участвуешь в текущей игре."
+    if game.get("phase") == "aborted":
+        return "⚠️ Партия отменена. Восстановление прав ещё выполняется."
     player = game["players"][user_id]
 
     if not game.get("started"):
@@ -6442,6 +6528,17 @@ async def give_chat_diamonds_command(message: Message):
         await localized_message_answer(message, str(exc))
 
 
+@dp.message(Command("share"))
+async def share_command(message: Message):
+    if not BOT_USERNAME:
+        return
+    url=f"https://t.me/{BOT_USERNAME}"
+    game=games.get(message.chat.id)
+    if game and game.get("phase")=="lobby":
+        url+=f"?start=join_{message.chat.id}"
+    await localized_message_answer(message, f"🤵🏻 Приглашение в Мафию:\n{url}", disable_web_page_preview=True)
+
+
 @dp.message(Command("help"))
 async def help_command(message: Message):
     user_id = message.from_user.id
@@ -6495,10 +6592,10 @@ class NightSilenceMiddleware(BaseMiddleware):
                     and event.from_user.id not in game.get("hooked_day", set())):
                 mark_player_active(game, event.from_user.id)
 
-            if game and game.get("started") and game.get("phase") == "night":
+            if game and game.get("started") and game.get("phase") == "night" and event.from_user and should_silence_sender(game, event.from_user.id):
                 # Management commands must reach their handlers even at night.
                 # This does not permit ordinary messages to bypass night silence.
-                command = (event.text or "").split(maxsplit=1)[0].split("@", 1)[0].lower()
+                command = ((event.text or "").split(maxsplit=1) or [""])[0].split("@", 1)[0].lower()
                 if command in ("/leave", "/quit", "/exit", "/cancel", "/stop", "/id", "/next"):
                     return await handler(event, data)
                 # Delete ANY user message: text, /commands, stickers, GIFs,
@@ -6547,12 +6644,12 @@ def should_silence_sender(game, user_id):
     cfg = game_cfg(game)
     player = game["players"].get(user_id)
     if not player:
-        return True
+        return cfg.get("mute_nonplayers", True)
     if not player.get("alive") and cfg.get("mute_dead", True):
         return True
     if game.get("phase") == "night" and cfg.get("mute_sleeping", True) and player.get("alive"):
         return True
-    if user_id in game.get("hooked_day", set()) and game.get("phase") in ("morning", "discussion", "voting", "resolving_vote"):
+    if cfg.get("mute_hooker", True) and user_id in game.get("hooked_day", set()) and game.get("phase") in ("morning", "discussion", "voting", "resolving_vote", "execution_confirmation"):
         return True
     return False
 
@@ -6561,7 +6658,7 @@ async def enforce_group_message(message: Message):
     if message.chat.type not in ("group", "supergroup"):
         return False
     game = games.get(message.chat.id)
-    if not game or not game.get("started"):
+    if not game or not game.get("started") or game.get("phase") in ("aborted","finished"):
         return False
     cfg = game_cfg(game)
     if should_silence_sender(game, message.from_user.id):
@@ -6587,7 +6684,7 @@ async def game_media_guard(message: Message):
     if message.chat.type not in ("group", "supergroup"):
         return
     game = games.get(message.chat.id)
-    if not game or not game.get("started"):
+    if not game or not game.get("started") or game.get("phase") in ("aborted","finished"):
         return
     if should_silence_sender(game, message.from_user.id) or game_cfg(game).get("delete_media", False):
         try:
@@ -6646,7 +6743,7 @@ async def game_text_guard(message: Message):
     # including slash commands. Delete first, before any other fallback logic.
     if message.chat.type in ("group", "supergroup"):
         game = games.get(message.chat.id)
-        if game and game.get("started") and should_silence_sender(game, message.from_user.id):
+        if game and game.get("started") and game.get("phase") not in ("aborted","finished") and should_silence_sender(game, message.from_user.id):
             try:
                 await message.delete()
             except Exception:
@@ -6664,6 +6761,14 @@ async def game_text_guard(message: Message):
 # =========================================================
 # MAIN / LOCAL POLLING + RENDER WEBHOOK
 # =========================================================
+
+for _transition_name in (
+    "start_real_game", "night_phase", "resolve_night", "morning_phase", "discussion_phase",
+    "voting_phase", "resolve_voting", "start_execution_confirmation", "resolve_execution_confirmation",
+    "execute_day_candidate", "finish_kamikaze_choice", "game_over", "leave_player_from_game",
+):
+    globals()[_transition_name] = runtime.serialized(globals()[_transition_name])
+
 
 WEB_SERVER_HOST = "0.0.0.0"
 WEB_SERVER_PORT = int(os.getenv("PORT", "10000"))
@@ -6712,11 +6817,15 @@ async def register_bot_commands():
 async def initialize_bot():
     """Initialize PostgreSQL and common bot state."""
     global BOT_USERNAME, BOT_DISPLAY_NAME
+    logging.basicConfig(level=logging.INFO,format="%(asctime)s %(levelname)s %(name)s %(message)s")
 
     await init_db()
     await create_tables()
     await ensure_extra_tables()
     await owner.ensure_tables()
+    await runtime.ensure_tables()
+    await safe_economy.ensure_tables()
+    runtime.enabled = True
     await ensure_admin_bridge_tables()
     await load_users_from_db()
     await load_group_settings()
@@ -6724,7 +6833,9 @@ async def initialize_bot():
     bot_info = await bot.get_me()
     BOT_USERNAME = bot_info.username
     BOT_DISPLAY_NAME = bot_info.first_name or "Mafia"
+    await runtime.recover()
     await register_bot_commands()
+    runtime.spawn(runtime.maintenance(), label="cleanup maintenance")
 
     print("================================")
     print("🎭 MAFIA BOT")
@@ -6749,8 +6860,10 @@ async def initialize_bot():
 async def close_resources():
     """Safely close PostgreSQL and Telegram HTTP session."""
     try:
-        await close_db()
+        await runtime.shutdown()
+        await save_users()
     finally:
+        await close_db()
         await bot.session.close()
 
 
@@ -6795,7 +6908,9 @@ async def on_shutdown(app: web.Application):
 
 async def health(request: web.Request):
     """Simple health endpoint for Render/browser checks."""
-    return web.json_response({"status": "ok", "bot": BOT_USERNAME})
+    return web.json_response({"status":"draining" if runtime.draining else "ok","bot":BOT_USERNAME,
+        "active_games":len(games),"cleanup_pending":sum(g.get("phase")=="aborted" for g in games.values()),
+        "telegram":dict(runtime.transport.metrics)})
 
 
 def create_app() -> web.Application:
