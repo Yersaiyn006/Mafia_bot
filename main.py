@@ -74,7 +74,7 @@ MORNING_GIF_PATH = BASE_DIR / "assets" / "morning.mp4"
 
 NIGHT_TIME = 30
 DISCUSSION_TIME = 30
-VOTING_TIME = 30
+VOTING_TIME = 60
 
 MIN_PLAYERS = 4
 MAX_PLAYERS = 20
@@ -516,12 +516,11 @@ ROLE_SETTING_LABELS = {role: ROLE_NAMES[role] for role in ROLE_SETTINGS_UI_ORDER
 TIMING_OPTIONS = {
     "registration": [30,45,60,75,90,120,180,240,300,360],
     "night": [30,45,60,75,90,120,180,240,300,360],
-    "day": [15,30,45,60,75,90,120,180],
-    "voting": [15,30,45,60,75,90,120,180],
+    "voting": [60],
     "confirmation": [5,10,15,20,30,45,60],
 }
 TIMING_LABELS = {
-    "registration":"🕐 Регистрация", "night":"🕐 Ночь", "day":"🕐 День",
+    "registration":"🕐 Регистрация", "night":"🕐 Ночь",
     "voting":"🕐 Голосование", "confirmation":"🕐 Подтверждение",
     "leave_limit":"🕐 Ограничение выхода",
 }
@@ -586,7 +585,7 @@ def default_chat_settings():
         "enabled_roles": {**{r: True for r in ROLE_SETTING_ORDER}, ROLE_LUCKY: True, ROLE_KAMIKAZE: True, ROLE_JOURNALIST: False, ROLE_BODYGUARD: False, ROLE_MAYOR: False},
         "don_checks_commissar": False,  # legacy setting, disabled: Don only votes for kills
         "role_order": list(ROLE_SETTING_ORDER),
-        "timings": {"registration":60, "night":45, "day":45, "voting":45, "confirmation":10, "leave_limit":3600},
+        "timings": {"registration":60, "night":45, "day":45, "voting":60, "confirmation":10, "leave_limit":3600},
         "mute_dead": True, "mute_hooker": True, "mute_sleeping": True, "mute_nonplayers": True,
         "admin_only_start": True, "pin_registration": False, "buffs": True,
         "show_killers": True, "delete_media": False, "moderator_features": True,
@@ -965,6 +964,7 @@ async def settings_callbacks(callback: CallbackQuery):
            "mute":3,"misc":3,"bool":5,"setbool":5,"mafiacount":3,"setmafia":4,"lang":3,
            "setlang":4,"roleorder":3,"rup":4,"rdown":4,"rreset":3,"nop":3,"exit":3,"quorum":3,"setquorum":4}
     valid=action in arity and len(parts)==arity[action]
+    if valid and action=="timing":valid=parts[2] in TIMING_LABELS
     if valid and action=="settime":
         allowed=[v for v,_ in LEAVE_OPTIONS] if parts[2]=="leave_limit" else TIMING_OPTIONS.get(parts[2],[])
         valid=parts[3].isdigit() and int(parts[3]) in allowed
@@ -1726,6 +1726,7 @@ async def update_registration_lobby(chat_id, game, remaining=None):
 
 async def registration_timeout(chat_id, round_id):
     last_display = None
+    next_notice_at = time.time() + 30
     try:
         while True:
             game = games.get(chat_id)
@@ -1738,11 +1739,21 @@ async def registration_timeout(chat_id, round_id):
             remaining = max(0, int(deadline - time.time()))
             if remaining <= 0:
                 break
-            # Edit one countdown message instead of flooding chat with new Join buttons.
-            display = remaining if remaining <= 10 else (remaining // 30) * 30
-            if display != last_display:
-                await update_registration_lobby(chat_id, game, remaining)
+            display = remaining // 30
+            if last_display is None or time.time() >= next_notice_at:
+                async with runtime.lock(chat_id):
+                    if games.get(chat_id) is not game or game.get("started") or game.get("phase") != "lobby":
+                        return
+                    await update_registration_lobby(chat_id, game, remaining)
+                    if last_display is not None:
+                        notice = await send_localized_message(
+                            chat_id,
+                            lobby_text(game) + f"\n\n⏳ До окончания регистрации {format_registration_time(remaining)}",
+                            parse_mode="HTML",
+                        )
+                        game.setdefault("registration_notice_ids", []).append(notice.message_id)
                 last_display = display
+                next_notice_at = time.time() + 30
             await asyncio.sleep(1)
     except asyncio.CancelledError:
         return
@@ -1926,7 +1937,7 @@ async def start(message: Message):
             return
         await localized_message_answer(message, 
             "🎭 МАФИЯ\n\n"
-            "Используй /game или /mafia, чтобы создать игру в этой группе.\n\n"
+            "Используй /game, чтобы создать игру в этой группе.\n\n"
             "После начала игры все личные действия будут приходить в личные сообщения."
         )
         return
@@ -2031,7 +2042,6 @@ async def shop_command(message: Message):
 # CREATE GAME
 # =========================================================
 
-@dp.message(Command("mafia"))
 async def create_game(message: Message):
 
     if message.chat.type not in ["group", "supergroup"]:
@@ -4099,7 +4109,7 @@ ROLE_TO_ACTION = {
 }
 
 NO_SELF_ACTIONS = {
-    "detective", "maniac", "hooker", "hobo", "journalist", "bodyguard"
+    "mafia", "detective", "maniac", "hooker", "hobo", "journalist", "bodyguard"
 }
 
 # All active roles choose simultaneously throughout one shared night.
@@ -4159,8 +4169,8 @@ def action_targets(game, action, actor_id):
 
     if action == "mafia":
         if game_cfg(game).get("friendly_fire", False):
-            return alive
-        return [p for p in alive if not is_mafia_role(p["role"])]
+            return [p for p in alive if get_player_id(game, p) != actor_id]
+        return [p for p in alive if not is_mafia_role(p["role"]) and get_player_id(game, p) != actor_id]
 
     if action == "doctor":
         # Doctor may heal self exactly once per game.
@@ -4639,7 +4649,7 @@ def _choose_mafia_target(game, na, blocked_ids):
         if mid in blocked_ids:
             continue
         target_id = mafia_ballots.get(mid)
-        if target_id is None:
+        if target_id is None or target_id == mid:
             continue
         target_player = game["players"].get(target_id)
         if not target_player or not target_player.get("alive"):
@@ -5258,65 +5268,21 @@ async def morning_phase(chat_id):
     alive_count = len(alive_players(game))
     lang = game_lang(game)
     summary_labels = {
-        "kk": ("Олардың кейбіреулері:", "Барлығы: {count} адам.", "Түн нәтижесін талқылау, тергеу жұмыстарын жүргізу уақыты келді..."),
-        "ru": ("Среди них:", "Всего: {count} игроков.", "Пора обсудить итоги ночи и начать расследование..."),
-        "en": ("Among them:", "Total: {count} players.", "Time to discuss the night and investigate..."),
+        "kk": ("Олардың кейбіреулері:", "Барлығы: {count} адам.", "Дауыс беру басталады. Уақыт: 60 секунд."),
+        "ru": ("Среди них:", "Всего: {count} игроков.", "Начинается голосование. Время: 60 секунд."),
+        "en": ("Among them:", "Total: {count} players.", "Voting starts now. Time: 60 seconds."),
     }
     a, b, c = summary_labels.get(lang, summary_labels["en"])
     roster = (alive_roster_text(game) + f"\n\n<b>{a}</b>\n" + role_summary_text(game)
               + f"\n<b>{b.format(count=alive_count)}</b>\n\n{c}")
     await bot.send_message(chat_id, roster, parse_mode="HTML")
 
-    await discussion_phase(chat_id)
+    await voting_phase(chat_id)
 
 
 # =========================================================
 # DISCUSSION
 # =========================================================
-
-async def discussion_phase(chat_id):
-
-    if chat_id not in games:
-        return
-
-    game = games[chat_id]
-
-    await cancel_timer(game)
-
-    game["phase"] = "discussion"
-
-    # Customer requested no separate DISCUSSION announcement.
-    # The phase and its configured timer are intentionally preserved.
-    current_round = game["round_id"]
-
-    start_timer(game, discussion_timer(chat_id, current_round))
-
-
-async def discussion_timer(chat_id, round_id):
-
-    if chat_id not in games:
-        return
-    game = games[chat_id]
-
-    try:
-        await asyncio.sleep(int(game_cfg(game)["timings"].get("day", DISCUSSION_TIME)))
-    except asyncio.CancelledError:
-        return
-
-    async with runtime.lock(chat_id):
-        if chat_id not in games:
-            return
-
-        game = games[chat_id]
-
-        if game["phase"] != "discussion":
-            return
-
-        if game["round_id"] != round_id:
-            return
-
-        await voting_phase(chat_id)
-
 
 # =========================================================
 # VOTING KEYBOARD
@@ -5357,7 +5323,7 @@ async def voting_phase(chat_id):
     # One short translation at phase start, never per vote callback.
     game["public_vote_phrase"] = await prepare_public_vote_phrase(game)
 
-    voting_seconds = int(game_cfg(game)["timings"].get("voting", VOTING_TIME))
+    voting_seconds = VOTING_TIME
 
     game["public_votes_message_id"] = None
 
@@ -5560,7 +5526,7 @@ async def voting_timeout(chat_id, round_id):
     game = games[chat_id]
 
     try:
-        await asyncio.sleep(int(game_cfg(game)["timings"].get("voting", VOTING_TIME)))
+        await asyncio.sleep(VOTING_TIME)
     except asyncio.CancelledError:
         return
 
@@ -6230,49 +6196,6 @@ async def game_over(chat_id, title, description, winner_side=None):
 # COMMAND TO SHOW STATUS
 # =========================================================
 
-@dp.message(Command("status"))
-async def status_command(message: Message):
-
-    if message.chat.type == "private":
-        found=[]
-        for cid,current in list(games.items()):
-            if message.from_user.id not in current.get("players",{}):
-                continue
-            try:
-                chat=await bot.get_chat(cid)
-                label=next_chat_link(cid,chat.title or str(cid),chat)
-            except Exception:
-                label=str(cid)
-            found.append(f"{label} — {esc(current.get('phase','?'))}")
-        await message.answer("\n".join(found) if found else "Сейчас ты не участвуешь в игре.",parse_mode="HTML",disable_web_page_preview=True)
-        return
-
-    chat_id = message.chat.id
-
-    if chat_id not in games:
-        await localized_message_answer(message, "❌ Сейчас нет активной игры.")
-        return
-
-    game = games[chat_id]
-
-    if not game["started"]:
-        await localized_message_answer(message, lobby_text(game), parse_mode="HTML")
-        return
-
-    text = (
-        "🎭 СТАТУС ИГРЫ\n\n"
-        f"📍 Фаза: {game['phase']}\n"
-        f"🌙 День: {game['day']}\n\n"
-        "👥 Живые игроки:\n"
-    )
-
-    for player in alive_players(game):
-        text += f"• {player['name']}\n"
-
-    await localized_message_answer(message, text)
-
-
-
 @dp.message(Command("game"))
 async def game_alias(message: Message):
     await create_game(message)
@@ -6485,16 +6408,15 @@ async def top_command(message: Message):
     rows = await weekly_top(message.chat.id, 10)
     if not rows:
         await localized_message_answer(message, 
-            "🏆 Лучшие игроки недели:\n\n"
+            "🏆Лучшие игроки недели:\n\n"
             "Пока за последние 7 дней в этой группе нет записанных побед."
         )
         return
-    lines = ["🏆 <b>Лучшие игроки недели:</b>", ""]
-    medals = ["🥇", "🥈", "🥉"]
+    lines = ["🏆Лучшие игроки недели:", ""]
     for i, row in enumerate(rows, 1):
-        prefix = medals[i-1] if i <= 3 else f"{i}."
+        prefix = "" if i <= 3 else f"{i}. "
         lines.append(
-            f"{prefix} {mention(int(row['user_id']), row['player_name'])} — "
+            f"{prefix}{mention(int(row['user_id']), row['player_name'])} — "
             f"{int(row['wins'])} побед"
         )
     await send_localized_message(message.chat.id, "\n".join(lines), parse_mode="HTML")
@@ -6518,7 +6440,7 @@ async def give_chat_diamonds_command(message: Message):
     parts = (message.text or "").split()
     try:
         if len(parts) != 2:
-            raise ValueError("Формат: /give количество. Кристаллы переводятся с твоего баланса в чат.")
+            raise ValueError("Чтобы перевести камни в адрес чата, напишите /give и кол-во передаваемых камней.")
         amount = owner.positive_number(parts[1])
         uid = message.from_user.id
         get_user(uid, message.from_user.full_name)
@@ -6714,7 +6636,7 @@ async def relay_dead_player_message(message: Message):
         return
     # One message may be relevant to multiple groups: never guess a destination.
     if len(eligible) > 1:
-        await message.answer("💀 Ты участвуешь в нескольких играх. Уточни чат через /status.")
+        await message.answer("💀 Ты участвуешь в нескольких играх. Не могу определить, в какую группу отправить сообщение.")
         return
     game = eligible[0]
     group_id = game["chat_id"]
@@ -6763,7 +6685,7 @@ async def game_text_guard(message: Message):
 # =========================================================
 
 for _transition_name in (
-    "start_real_game", "night_phase", "resolve_night", "morning_phase", "discussion_phase",
+    "start_real_game", "night_phase", "resolve_night", "morning_phase",
     "voting_phase", "resolve_voting", "start_execution_confirmation", "resolve_execution_confirmation",
     "execute_day_candidate", "finish_kamikaze_choice", "game_over", "leave_player_from_game",
 ):
@@ -6786,7 +6708,6 @@ async def register_bot_commands():
         BotCommand(command="profile", description="Профиль"),
         BotCommand(command="id", description="Узнать свой Telegram ID"),
         BotCommand(command="shop", description="Магазин"),
-        BotCommand(command="status", description="Статус игры"),
         BotCommand(command="leave", description="Выйти из своей игры"),
         BotCommand(command="issue", description="Обращение разработчику"),
     ]
@@ -6806,8 +6727,6 @@ async def register_bot_commands():
         BotCommand(command="leave", description="выйти из своей игры"),
         BotCommand(command="share", description="пригласить друзей"),
         BotCommand(command="help", description="помощь"),
-        BotCommand(command="mafia", description="создать игру"),
-        BotCommand(command="status", description="статус игры"),
     ]
     await bot.set_my_commands(private_commands, scope=BotCommandScopeDefault())
     await owner.publish_owner_menu(bot, private_commands)
@@ -6852,7 +6771,7 @@ async def initialize_bot():
 
     print(
         f"Night: {NIGHT_TIME}s | "
-        f"Discussion: {DISCUSSION_TIME}s | "
+        f"Separate discussion: disabled | "
         f"Voting: {VOTING_TIME}s"
     )
 
