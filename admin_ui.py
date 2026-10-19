@@ -5,6 +5,7 @@ from aiogram.filters import Command
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from database import get_pool
 import owner_features as owner
+import copy
 
 COPY = {
  'ru': {
@@ -128,6 +129,7 @@ async def transfer(app,uid,chat_id,amount,request_key):
                   ON CONFLICT(chat_id) DO UPDATE SET diamonds=mafia_chat_economy.diamonds+$2,updated_at=NOW() RETURNING diamonds''',chat_id,amount)
                 await c.execute('INSERT INTO mafia_chat_transfers(user_id,request_key,chat_id,amount) VALUES($1,$2,$3,$4)',uid,request_key,chat_id,amount)
         profile['diamonds']=balance
+        app._saved_users[uid]=copy.deepcopy(profile)
         return chat_balance
 
 
