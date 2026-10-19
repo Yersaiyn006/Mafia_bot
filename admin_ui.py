@@ -148,6 +148,20 @@ def install(app):
             await message.answer(text('ru','private'))
             return
         lang=app.get_lang(message.from_user.id)
+        replied = getattr(message, 'reply_to_message', None)
+        if replied is not None:
+            target = getattr(replied, 'from_user', None)
+            if getattr(replied, 'sender_chat', None) or target is None:
+                notice = {
+                    'ru': 'У этого сообщения нет открытого ID пользователя: оно отправлено от имени группы или канала.',
+                    'kk': 'Бұл хабарлама топ не арна атынан жіберілген. Пайдаланушының ID нөмірі ашық емес.',
+                    'en': 'This message was sent on behalf of a group or channel; a user ID is unavailable.',
+                }.get(lang, 'A user ID is unavailable for this message.')
+                await message.answer(notice)
+                return
+            name = app.esc(target.full_name)
+            await message.answer(f'<a href="tg://user?id={target.id}">{name}</a>\nID: <code>{target.id}</code>', parse_mode='HTML')
+            return
         await message.answer(text(lang,'id',uid=message.from_user.id),parse_mode='HTML')
 
     @app.dp.callback_query(lambda c:c.data and c.data.startswith('rent:activate:'))
