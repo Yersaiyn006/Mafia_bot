@@ -20,7 +20,9 @@ async def init_db():
     _pool = await asyncpg.create_pool(
         DATABASE_URL,
         min_size=1,
-        max_size=10
+        max_size=10,
+        timeout=15,
+        command_timeout=15
     )
 
     print("✅ PostgreSQL pool создан")
