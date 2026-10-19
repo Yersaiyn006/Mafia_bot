@@ -1,6 +1,7 @@
 import asyncio
 import sys
 import owner_features as owner
+import admin_ui
 import html as html_utils
 import json
 import os
@@ -49,6 +50,7 @@ PROVIDER_TOKEN = os.getenv("PROVIDER_TOKEN", "")
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 owner.install(sys.modules[__name__])
+admin_ui.install(sys.modules[__name__])
 
 BOT_USERNAME = None
 BOT_DISPLAY_NAME = "Mafia"
@@ -872,17 +874,24 @@ async def send_settings_home(user_id, chat_id, edit_message=None, ephemeral=Fals
 
 @dp.my_chat_member()
 async def remember_bot_adder(event: ChatMemberUpdated):
-    try:
-        old=event.old_chat_member.status; new=event.new_chat_member.status
-        if old in ("left","kicked") and new in ("member","administrator"):
-            cfg=get_chat_settings(event.chat.id)
-            cfg["owner_id"]=event.from_user.id
-            await save_chat_settings(event.chat.id)
-            ok, missing = await bot_game_admin_check(event.chat.id)
-            if not ok:
-                await bot.send_message(event.chat.id, admin_required_text(missing))
-    except Exception:
-        pass
+    if event.chat.type not in ("group", "supergroup"):
+        return
+    old = event.old_chat_member.status
+    new = event.new_chat_member.status
+    added = old in ("left", "kicked") and new in ("member", "administrator")
+    promoted = old == "member" and new == "administrator"
+    if not (added or promoted):
+        return
+    if added:
+        cfg = get_chat_settings(event.chat.id)
+        cfg["owner_id"] = event.from_user.id
+        await save_chat_settings(event.chat.id)
+        await admin_ui.welcome(sys.modules[__name__], event.chat.id, rights=new == "administrator")
+    elif promoted:
+        lang = get_chat_settings(event.chat.id)["language"]
+        await bot.send_message(event.chat.id, admin_ui.text(lang, "rights"), parse_mode="HTML")
+    if new == "administrator" and not await owner.rental_active(event.chat.id):
+        await admin_ui.rental_card(sys.modules[__name__], event.chat.id)
 
 
 @dp.message(Command("settings"))
@@ -1719,6 +1728,18 @@ async def start(message: Message):
         )
         return
 
+    payload = (message.text or "").split(maxsplit=1)
+    payload = payload[1] if len(payload) == 2 else ""
+    if payload == "buy_diamond":
+        await message.answer(t(user_id, "diamond_menu_title") + "\n\n" + t(user_id, "diamond_menu_subtitle"), reply_markup=diamond_keyboard(user_id))
+        return
+    if payload.startswith("contribute_"):
+        try:
+            await admin_ui.contribute(sys.modules[__name__], message, int(payload[len("contribute_"):]))
+        except (ValueError, TypeError, admin_ui.TelegramBadRequest, admin_ui.TelegramForbiddenError):
+            await message.answer("❌ Неверная ссылка группы или бот больше не имеет к ней доступа.")
+        return
+
     # Deep-link from the group lobby: https://t.me/<bot>?start=join_<chat_id>
     parts = (message.text or "").split(maxsplit=1)
     if len(parts) == 2 and parts[1].startswith("join_"):
@@ -1816,7 +1837,7 @@ async def create_game(message: Message):
 
     chat_id = message.chat.id
     if not await owner.rental_active(chat_id):
-        await localized_message_answer(message, "❌ Аренда неактивна. 30 дней — 12 💎. Пополнение: /give количество, затем /prolong.")
+        await admin_ui.rental_card(sys.modules[__name__], chat_id)
         return
 
     if chat_id in games:
@@ -2761,7 +2782,7 @@ def profile_text(user_id):
     profile = get_user(user_id)
 
     return (
-        t(user_id, "profile_title", name=mention(user_id, profile["name"])) + "\n\n"
+        t(user_id, "profile_title", name=mention(user_id, profile["name"])) + f"\nID: <code>{user_id}</code>\n\n"
         + t(user_id, "profile_money", v=profile["money"]) + "\n"
         + t(user_id, "profile_diamond", v=profile["diamonds"]) + "\n\n"
         + t(user_id, "profile_protection", v=profile["protection"]) + "\n"
@@ -3550,7 +3571,7 @@ async def start_real_game(chat_id):
 
     game = games[chat_id]
     if not await owner.rental_active(chat_id):
-        await send_localized_message(chat_id, "❌ Аренда неактивна. Продли через /prolong: 30 дней за 12 💎.")
+        await admin_ui.rental_card(sys.modules[__name__], chat_id)
         return
     for uid in list(game["players"]):
         if await owner.is_banned(uid):
@@ -6276,7 +6297,7 @@ async def chat_balance_command(message: Message):
         await localized_message_answer(message, "❌ Баланс кристаллов привязан к группе.")
         return
     diamonds = await get_chat_diamonds(message.chat.id)
-    await send_localized_message(message.chat.id, f"Баланс чата: 💎 {diamonds}")
+    await bot.send_message(message.chat.id, admin_ui.text(get_chat_settings(message.chat.id)["language"], "balance", balance=diamonds), reply_markup=admin_ui.balance_keyboard(sys.modules[__name__], message.chat.id))
 
 
 @dp.message(Command("give"))
@@ -6291,20 +6312,8 @@ async def give_chat_diamonds_command(message: Message):
             raise ValueError("Формат: /give количество. Кристаллы переводятся с твоего баланса в чат.")
         amount = owner.positive_number(parts[1])
         uid = message.from_user.id
-        async with owner.ECONOMY_LOCK:
-            profile = get_user(uid, message.from_user.full_name)
-            if profile["diamonds"] < amount:
-                raise ValueError("❌ Недостаточно кристаллов на личном балансе.")
-            await save_user.__wrapped__(uid)
-            pool = await get_pool()
-            async with pool.acquire() as conn:
-                async with conn.transaction():
-                    balance = await conn.fetchval("UPDATE users SET diamonds=diamonds-$2, updated_at=NOW() WHERE telegram_id=$1 AND diamonds >= $2 RETURNING diamonds", uid, amount)
-                    if balance is None:
-                        raise ValueError("❌ Недостаточно кристаллов.")
-                    chat_balance = await conn.fetchval("""INSERT INTO mafia_chat_economy(chat_id,diamonds) VALUES($1,$2)
-                       ON CONFLICT(chat_id) DO UPDATE SET diamonds=mafia_chat_economy.diamonds+$2, updated_at=NOW() RETURNING diamonds""", message.chat.id, amount)
-            profile["diamonds"] = balance
+        get_user(uid, message.from_user.full_name)
+        chat_balance = await admin_ui.transfer(sys.modules[__name__], uid, message.chat.id, amount, f"give:{message.chat.id}:{message.message_id}")
         await localized_message_answer(message, f"✅ В чат переведено {amount} 💎. Баланс чата: {chat_balance} 💎.")
     except ValueError as exc:
         await localized_message_answer(message, str(exc))
@@ -6367,7 +6376,7 @@ class NightSilenceMiddleware(BaseMiddleware):
                 # Management commands must reach their handlers even at night.
                 # This does not permit ordinary messages to bypass night silence.
                 command = (event.text or "").split(maxsplit=1)[0].split("@", 1)[0].lower()
-                if command in ("/leave", "/quit", "/exit", "/cancel", "/stop"):
+                if command in ("/leave", "/quit", "/exit", "/cancel", "/stop", "/id"):
                     return await handler(event, data)
                 # Delete ANY user message: text, /commands, stickers, GIFs,
                 # photos, voice, video, files, polls, etc.
@@ -6547,6 +6556,7 @@ async def register_bot_commands():
     private_commands = [
         BotCommand(command="start", description="Запустить бота"),
         BotCommand(command="profile", description="Профиль"),
+        BotCommand(command="id", description="Узнать свой Telegram ID"),
         BotCommand(command="shop", description="Магазин"),
         BotCommand(command="status", description="Статус игры"),
         BotCommand(command="leave", description="Выйти из своей игры"),
@@ -6561,6 +6571,7 @@ async def register_bot_commands():
         BotCommand(command="top", description="рейтинг"),
         BotCommand(command="settings", description="настройки игры", is_ephemeral=True),
         BotCommand(command="balance", description="баланс"),
+        BotCommand(command="id", description="мой Telegram ID"),
         BotCommand(command="prolong", description="продлить аренду"),
         BotCommand(command="give", description="добавить кристаллы в чат"),
         BotCommand(command="cancel", description="отменить всю игру"),
