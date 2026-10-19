@@ -41,6 +41,11 @@ async def ensure_tables():
     pool = await get_pool()
     async with pool.acquire() as c:
         await c.execute('''
+          CREATE TABLE IF NOT EXISTS mafia_chat_transfers (
+            user_id BIGINT NOT NULL, request_key TEXT NOT NULL,
+            chat_id BIGINT NOT NULL, amount BIGINT NOT NULL CHECK(amount > 0),
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            PRIMARY KEY(user_id, request_key));
           CREATE TABLE IF NOT EXISTS mafia_bans (
             user_id BIGINT PRIMARY KEY, banned_by BIGINT NOT NULL,
             banned_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
@@ -205,12 +210,8 @@ def install(app):
         if not owner_only_id(message.from_user.id) and not await app.is_group_admin(message.chat.id, message.from_user.id):
             await reply(message, '❌ Продлить аренду может администратор группы.')
             return
-        try:
-            expiry = await purchase_rental(message.chat.id, message.from_user.id, message.message_id)
-        except ValueError as exc:
-            await reply(message, str(exc))
-            return
-        await reply(message, f'✅ Аренда активна до {expiry:%d.%m.%Y %H:%M} UTC. Стоимость: 12 💎 за 30 дней.')
+        await app.admin_ui.rental_card(app, message.chat.id)
+
 
 
 async def publish_owner_menu(bot, commands):
