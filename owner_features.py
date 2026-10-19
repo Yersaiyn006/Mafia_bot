@@ -157,18 +157,9 @@ def install(app):
             raise ValueError('Формат: /givepf количество ID или /giveme количество')
         amount = positive_number(parts[1])
         uid = OWNER_ID if command == '/giveme' else telegram_id(parts[2])
-        async with ECONOMY_LOCK:
-            profile = app.get_user(uid)
-            previous = profile['diamonds']
-            if previous + amount > 2_147_483_647:
-                raise ValueError('Превышен предел баланса пользователя.')
-            profile['diamonds'] += amount
-            try:
-                await app.save_user.__wrapped__(uid)
-            except Exception:
-                profile['diamonds'] = previous
-                raise
-        await reply(message, f'✅ Начислено {amount} 💎 пользователю {uid}. Баланс: {profile["diamonds"]}.')
+        balance = await app.safe_economy.grant(app,uid,amount,f"{message.chat.id}:{message.message_id}")
+        await reply(message, f'✅ Начислено {amount} 💎 пользователю {uid}. Баланс: {balance}.')
+
 
     @app.dp.message(Command('ban', 'rban'))
     @owner_handler
