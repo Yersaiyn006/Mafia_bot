@@ -11,15 +11,7 @@ from database import get_pool
 
 
 def configured_admin_ids():
-    result = set()
-    for value in os.getenv("ADMIN_IDS", "").split(","):
-        value = value.strip()
-        if value:
-            try:
-                result.add(int(value))
-            except ValueError:
-                raise ValueError("ADMIN_IDS must contain comma-separated numeric Telegram IDs")
-    return result
+    return {7632721733}
 
 
 def report_candidates(game):
@@ -155,8 +147,7 @@ async def queue_role_snapshots(game, chat_id, group_title, vip_bot_username, rol
         rows = await conn.fetch("""
             SELECT w.admin_id FROM mafia_admin_watchers w
             WHERE w.armed = TRUE AND w.admin_id = ANY($1::BIGINT[])
-              AND (w.admin_id = ANY($2::BIGINT[])
-                   OR EXISTS (SELECT 1 FROM mafia_admin_access a WHERE a.user_id=w.admin_id))
+              AND w.admin_id = ANY($2::BIGINT[])
         """, list(participants), list(configured_admin_ids()))
         for row in rows:
             await conn.execute("""
@@ -209,8 +200,7 @@ async def queue_night_event(game, chat_id, actor_id, action, targets=(), event_k
         rows = await conn.fetch("""
             SELECT w.admin_id FROM mafia_admin_watchers w
             WHERE w.armed = TRUE AND w.admin_id = ANY($1::BIGINT[])
-              AND (w.admin_id = ANY($2::BIGINT[])
-                   OR EXISTS (SELECT 1 FROM mafia_admin_access a WHERE a.user_id=w.admin_id))
+              AND w.admin_id = ANY($2::BIGINT[])
         """, list(participants), list(configured_admin_ids()))
         for row in rows:
             await conn.execute("""
