@@ -1132,24 +1132,147 @@ async def set_next_game_alert(chat_id, user_id, enabled):
             """, chat_id, user_id)
 
 
+def next_chat_link(chat_id, title, chat=None):
+    username = getattr(chat, "username", None) if chat else None
+    url = f"https://t.me/{username}" if username else (
+        f"https://t.me/c/{str(chat_id)[4:]}/1" if str(chat_id).startswith("-100") else None
+    )
+    label = esc(title)
+    return f'<a href="{url}">{label}</a>' if url else label
+
+
+async def send_next_game_confirmation(user_id, chat_id, title, chat=None):
+    label = next_chat_link(chat_id, title, chat)
+    lang = get_lang(user_id)
+    heading = {
+        "ru": "Ждём оповещение о новой регистрации в чате",
+        "kk": "Чаттағы жаңа тіркелу туралы хабарламаны күтеміз",
+        "en": "Waiting for a new registration notification in",
+    }.get(lang, "Waiting for a new registration notification in")
+    await bot.send_message(user_id, f"{heading}\n{label}", parse_mode="HTML", disable_web_page_preview=True)
+
+
+@dp.message(Command("next"))
+async def next_game_command(message: Message):
+    if message.chat.type not in ("group", "supergroup"):
+        await localized_message_answer(message, "Используй /next в группе, о следующей игре которой хочешь узнать.")
+        return
+    uid = message.from_user.id
+    get_user(uid, message.from_user.full_name)
+    try:
+        await send_next_game_confirmation(uid, message.chat.id, message.chat.title or "Mafia", message.chat)
+    except Exception:
+        await localized_message_answer(message, "❌ Сначала открой бота в личке и нажми /start, затем повтори /next в этой группе.")
+        return
+    await set_next_game_alert(message.chat.id, uid, True)
+    await localized_message_answer(message, "📩 Сообщу тебе в личку, когда в этой группе откроется новая регистрация.")
+
+
 async def notify_next_game_subscribers(chat_id, chat_title):
+    game = games.get(chat_id)
+    if not game or game.get("started") or game.get("phase") != "lobby":
+        return
+    token = game.setdefault("next_alert_token", os.urandom(6).hex())
     pool = await get_pool()
     async with pool.acquire() as conn:
-        rows = await conn.fetch(
-            "DELETE FROM mafia_next_game_alerts WHERE chat_id=$1 RETURNING user_id", chat_id
-        )
+        rows = await conn.fetch("SELECT user_id FROM mafia_next_game_alerts WHERE chat_id=$1", chat_id)
+    try:
+        chat = await bot.get_chat(chat_id)
+    except Exception:
+        chat = None
+    label = next_chat_link(chat_id, chat_title, chat)
+    lang = game_lang(game)
+    text = {
+        "kk": f"<b>Назар аударыңыз!</b>\n{label} чатында жаңа ойын басталып жатыр",
+        "ru": f"<b>Внимание!</b>\nВ чате {label} начинается новая игра",
+        "en": f"<b>Attention!</b>\nA new game is starting in {label}",
+    }.get(lang, f"<b>Attention!</b>\nA new game is starting in {label}")
+    join_label, cancel_label = {
+        "kk": ("🤵🏻 Қосылу", "🚫 Болдырмау"),
+        "ru": ("🤵🏻 Присоединиться", "🚫 Отмена"),
+        "en": ("🤵🏻 Join", "🚫 Cancel"),
+    }.get(lang, ("🤵🏻 Join", "🚫 Cancel"))
+    builder = InlineKeyboardBuilder()
+    builder.button(text=join_label, callback_data=f"next_join:{chat_id}:{token}")
+    builder.button(text=cancel_label, callback_data=f"next_skip:{chat_id}:{token}")
+    builder.adjust(2)
     for row in rows:
         uid = row["user_id"]
-        lang = get_lang(uid)
-        text = {
-            "kk": f"🎭 {chat_title} тобында жаңа ойынға тіркелу басталды!",
-            "ru": f"🎭 В группе «{chat_title}» открыта регистрация в новую игру!",
-            "en": f"🎭 Registration for a new game is open in {chat_title}!",
-        }.get(lang, f"🎭 New Mafia game in {chat_title}!")
+        if games.get(chat_id) is not game or game.get("started") or game.get("phase") != "lobby":
+            break
+        if await owner.is_banned(uid):
+            continue
         try:
-            await bot.send_message(uid, text)
+            await bot.send_message(uid, text, parse_mode="HTML", reply_markup=builder.as_markup(), disable_web_page_preview=True)
         except Exception as exc:
             print(f"[NEXT GAME ALERT] user={uid}: {exc!r}")
+            # Keep the subscription when delivery fails.
+            continue
+        await set_next_game_alert(chat_id, uid, False)
+
+
+@dp.callback_query(lambda c: c.data and (c.data.startswith("next_join:") or c.data.startswith("next_skip:")))
+async def next_game_join_callback(callback: CallbackQuery):
+    if not callback.message or callback.message.chat.type != "private":
+        await callback.answer("Открой уведомление в личке.", show_alert=True)
+        return
+    try:
+        action, raw_chat, token = callback.data.split(":")
+        chat_id = int(raw_chat)
+    except (ValueError, AttributeError):
+        await callback.answer("Неверная кнопка", show_alert=True)
+        return
+    if action == "next_skip":
+        await callback.answer()
+        await callback.message.edit_reply_markup(reply_markup=None)
+        return
+    game = games.get(chat_id)
+    def current():
+        return (games.get(chat_id) is game and game is not None
+                and not game.get("started") and game.get("phase") == "lobby"
+                and game.get("next_alert_token") == token
+                and (game.get("registration_deadline") or float("inf")) > time.time())
+    if not current():
+        await callback.answer("⏱ Регистрация в эту партию уже завершена.", show_alert=True)
+        return
+    uid = callback.from_user.id
+    try:
+        member = await bot.get_chat_member(chat_id, uid)
+        status = getattr(member.status, "value", member.status)
+        present = status in ("member", "administrator", "creator") or (status == "restricted" and getattr(member, "is_member", False))
+    except Exception:
+        present = False
+    if not present:
+        await callback.answer("Сначала вступи в эту группу, затем нажми «Присоединиться».", show_alert=True)
+        return
+    # Recheck after the Telegram request: registration can finish while awaiting it.
+    if not current():
+        await callback.answer("⏱ Регистрация в эту партию уже завершена.", show_alert=True)
+        return
+    if uid in game["players"]:
+        await callback.answer("Ты уже присоединился к этой игре.", show_alert=True)
+        return
+    if len(game["players"]) >= MAX_PLAYERS:
+        await callback.answer(f"В партии уже {MAX_PLAYERS} игроков.", show_alert=True)
+        return
+    until = leave_cooldowns.get((chat_id, uid), 0)
+    if until > time.time():
+        await callback.answer(f"После выхода подожди ещё {int(until-time.time())+1} сек.", show_alert=True)
+        return
+    get_user(uid, callback.from_user.full_name)
+    game["players"][uid] = {
+        "name": callback.from_user.full_name, "username": callback.from_user.username,
+        "alive": True, "role": None, "ability_used": False,
+        "shield_used": False, "documents_used": False, "self_heal_used": False,
+    }
+    await callback.answer({"kk": "✅ Ойынға қосылдың!", "ru": "✅ Ты присоединился!", "en": "✅ You joined!"}.get(game_lang(game), "✅ You joined!"))
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    remaining = max(0, int((game.get("registration_deadline") or time.time()) - time.time()))
+    await update_registration_lobby(chat_id, game, remaining)
+    await send_localized_message(uid, "✅ Ты зарегистрирован в партии. Жди начала игры — роль придёт сюда.")
 
 
 @dp.callback_query(lambda c: c.data and c.data.startswith("next_alert:"))
@@ -6376,7 +6499,7 @@ class NightSilenceMiddleware(BaseMiddleware):
                 # Management commands must reach their handlers even at night.
                 # This does not permit ordinary messages to bypass night silence.
                 command = (event.text or "").split(maxsplit=1)[0].split("@", 1)[0].lower()
-                if command in ("/leave", "/quit", "/exit", "/cancel", "/stop", "/id"):
+                if command in ("/leave", "/quit", "/exit", "/cancel", "/stop", "/id", "/next"):
                     return await handler(event, data)
                 # Delete ANY user message: text, /commands, stickers, GIFs,
                 # photos, voice, video, files, polls, etc.
