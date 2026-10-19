@@ -1,4 +1,6 @@
 import asyncio
+import sys
+import owner_features as owner
 import html as html_utils
 import json
 import os
@@ -46,6 +48,7 @@ PROVIDER_TOKEN = os.getenv("PROVIDER_TOKEN", "")
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
+owner.install(sys.modules[__name__])
 
 BOT_USERNAME = None
 BOT_DISPLAY_NAME = "Mafia"
@@ -1812,6 +1815,9 @@ async def create_game(message: Message):
         return
 
     chat_id = message.chat.id
+    if not await owner.rental_active(chat_id):
+        await localized_message_answer(message, "❌ Аренда неактивна. 30 дней — 12 💎. Пополнение: /give количество, затем /prolong.")
+        return
 
     if chat_id in games:
         await localized_message_answer(message, "❌ В этой группе уже есть активная игра.")
@@ -2395,6 +2401,7 @@ async def load_users_from_db():
     print(f"✅ Загружено пользователей из PostgreSQL: {len(users)}")
 
 
+@owner.serialized
 async def save_user(user_id):
     user = users.get(user_id)
     if not user:
@@ -2430,6 +2437,7 @@ async def save_user(user_id):
         )
 
 
+@owner.serialized
 async def save_users():
     """Сохраняет текущее состояние всех пользователей в PostgreSQL."""
     if not users:
@@ -3541,6 +3549,12 @@ async def start_real_game(chat_id):
         return
 
     game = games[chat_id]
+    if not await owner.rental_active(chat_id):
+        await send_localized_message(chat_id, "❌ Аренда неактивна. Продли через /prolong: 30 дней за 12 💎.")
+        return
+    for uid in list(game["players"]):
+        if await owner.is_banned(uid):
+            del game["players"][uid]
 
     ok, missing = await bot_game_admin_check(chat_id)
     if not ok:
@@ -4724,7 +4738,7 @@ async def resolve_night(chat_id):
         else:
             result = "👨🏼‍⚕️ Лечение не состоялось."
         try:
-            await bot.send_message(did, result)
+            await send_localized_message(did, result)
         except Exception:
             pass
 
@@ -4801,6 +4815,27 @@ async def resolve_night(chat_id):
             await send_localized_message(hid, text)
         except Exception:
             pass
+
+    # Inform blocked actors without changing their submitted choices or outcomes.
+    for blocked_id in blocked_ids:
+        if game["players"].get(blocked_id, {}).get("role") != ROLE_DOCTOR:
+            try:
+                await send_localized_message(blocked_id, "💃 Тебя заблокировали. Ночное действие не состоялось.")
+            except Exception:
+                pass
+    if game_cfg(game).get("action_notifications", True):
+        for action, choices, notice in (
+            ("hobo", na.get("hobo", {}), "🧙🏼‍♂️ Бомж наблюдал за твоим домом этой ночью."),
+            ("lawyer", {lawyer_id: lawyer_target_id} if lawyer_id else {}, "👨🏼‍💼 Адвокат приходил к тебе этой ночью."),
+            ("hooker", valid_hooker_visits, "💃 Любовница посетила тебя этой ночью."),
+        ):
+            for actor_id, target_id in choices.items():
+                if actor_id in blocked_ids or not target_id:
+                    continue
+                try:
+                    await send_localized_message(target_id, notice)
+                except Exception:
+                    pass
 
     # Journalist compares two teams. Lawyer/Documents can make a target look peaceful.
     journalist_reports = []
@@ -6250,24 +6285,29 @@ async def give_chat_diamonds_command(message: Message):
         await localized_message_answer(message, "❌ /give работает только в группе.")
         return
 
-    # Also accept /give 100 as a shortcut, while keeping the requested two-step flow.
-    parts = (message.text or "").split(maxsplit=1)
-    if len(parts) == 2:
-        raw = parts[1].strip().replace(" ", "")
-        if raw.isdigit() and 0 < int(raw) <= 1_000_000_000:
-            balance = await add_chat_diamonds(message.chat.id, int(raw))
-            await send_localized_message(
-                message.chat.id,
-                f"💎 Чат получил {int(raw)} кристаллов.\nБаланс чата: 💎 {balance}"
-            )
-            return
-
-    pending_chat_give[message.from_user.id] = message.chat.id
-    await send_localized_message(
-        message.chat.id,
-        "💎 Сколько кристаллов добавить в баланс этого чата?\n"
-        "Напиши количество одним числом. Пока кристаллы бесплатные."
-    )
+    parts = (message.text or "").split()
+    try:
+        if len(parts) != 2:
+            raise ValueError("Формат: /give количество. Кристаллы переводятся с твоего баланса в чат.")
+        amount = owner.positive_number(parts[1])
+        uid = message.from_user.id
+        async with owner.ECONOMY_LOCK:
+            profile = get_user(uid, message.from_user.full_name)
+            if profile["diamonds"] < amount:
+                raise ValueError("❌ Недостаточно кристаллов на личном балансе.")
+            await save_user.__wrapped__(uid)
+            pool = await get_pool()
+            async with pool.acquire() as conn:
+                async with conn.transaction():
+                    balance = await conn.fetchval("UPDATE users SET diamonds=diamonds-$2, updated_at=NOW() WHERE telegram_id=$1 AND diamonds >= $2 RETURNING diamonds", uid, amount)
+                    if balance is None:
+                        raise ValueError("❌ Недостаточно кристаллов.")
+                    chat_balance = await conn.fetchval("""INSERT INTO mafia_chat_economy(chat_id,diamonds) VALUES($1,$2)
+                       ON CONFLICT(chat_id) DO UPDATE SET diamonds=mafia_chat_economy.diamonds+$2, updated_at=NOW() RETURNING diamonds""", message.chat.id, amount)
+            profile["diamonds"] = balance
+        await localized_message_answer(message, f"✅ В чат переведено {amount} 💎. Баланс чата: {chat_balance} 💎.")
+    except ValueError as exc:
+        await localized_message_answer(message, str(exc))
 
 
 @dp.message(Command("help"))
@@ -6486,24 +6526,6 @@ async def game_text_guard(message: Message):
     if message.text and message.text.startswith("/"):
         return
 
-    pending_chat_id = pending_chat_give.get(message.from_user.id)
-    if pending_chat_id is not None and message.chat.id == pending_chat_id:
-        raw = (message.text or "").strip().replace(" ", "")
-        if not raw.isdigit():
-            await localized_message_answer(message, "❌ Напиши только число, например: 100")
-            return
-        amount = int(raw)
-        if amount <= 0 or amount > 1_000_000_000:
-            await localized_message_answer(message, "❌ Количество должно быть от 1 до 1 000 000 000.")
-            return
-        pending_chat_give.pop(message.from_user.id, None)
-        balance = await add_chat_diamonds(message.chat.id, amount)
-        await send_localized_message(
-            message.chat.id,
-            f"💎 Чат получил {amount} кристаллов.\nБаланс чата: 💎 {balance}"
-        )
-        return
-
     await enforce_group_message(message)
 
 
@@ -6549,6 +6571,7 @@ async def register_bot_commands():
         BotCommand(command="status", description="статус игры"),
     ]
     await bot.set_my_commands(private_commands, scope=BotCommandScopeDefault())
+    await owner.publish_owner_menu(bot, private_commands)
     await bot.set_my_commands(group_commands, scope=BotCommandScopeAllGroupChats())
 
 
@@ -6559,6 +6582,7 @@ async def initialize_bot():
     await init_db()
     await create_tables()
     await ensure_extra_tables()
+    await owner.ensure_tables()
     await ensure_admin_bridge_tables()
     await load_users_from_db()
     await load_group_settings()
