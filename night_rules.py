@@ -21,21 +21,25 @@ def preview_deaths(game, actions, blocked, choose_mafia, cfg, profiles):
         guard,client=actor('bodyguard','bodyguard')
         attacks=[]
         if target:attacks.append(('mafia',target,executor))
-        if victim:attacks.append(('maniac',victim,maniac))
-        if checked and game.get('detective_modes',{}).get(detective,'check')=='shoot':attacks.append(('commissioner',checked,detective))
-        revenge=[];guard_alive=guard is not None
+        if victim and victim!=maniac:attacks.append(('maniac',victim,maniac))
+        if checked and checked!=detective and game.get('detective_modes',{}).get(detective,'check')=='shoot':attacks.append(('commissioner',checked,detective))
+        revenge=[];guard_alive=guard is not None;dead_kamikazes=set()
         for source,uid,shooter in attacks:
             if guard_alive and client==uid and guard!=client:
                 players[guard]['alive']=False;continue
             p=players.get(uid)
-            if not p or not p.get('alive'):continue
+            if not p or not p.get('alive'):
+                if uid in dead_kamikazes and shooter and shooter!=uid:revenge.append(shooter)
+                continue
             profile=inventory.setdefault(uid,{})
             if cfg.get('buffs',True) and not p.get('shield_used') and profile.get('protection',0)>0:
                 profile['protection']-=1;p['shield_used']=True;continue
             if patient==uid:continue
             if p.get('role')=='lucky' and random.random()<max(0.,min(1.,float(cfg.get('lucky_survival_chance',.5)))):continue
             p['alive']=False
-            if p.get('role')=='kamikaze' and shooter and shooter!=uid:revenge.append(shooter)
+            if p.get('role')=='kamikaze':
+                dead_kamikazes.add(uid)
+                if shooter and shooter!=uid:revenge.append(shooter)
         for uid in revenge:
             if uid in players:players[uid]['alive']=False
         return {uid for uid,p in players.items() if not p.get('alive')}
