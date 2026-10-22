@@ -735,17 +735,13 @@ async def is_group_admin(chat_id, user_id):
 
 
 async def is_settings_admin(chat_id, user_id):
-    cfg=get_chat_settings(chat_id)
-    owner_id = cfg.get("owner_id")
-    if owner_id is not None:
-        return owner_id == user_id and await is_group_admin(chat_id,user_id)
-    # Старые группы, где бот был добавлен до обновления: первый реальный админ
-    # сможет открыть настройки и будет сохранён как владелец настроек.
-    try:
-        member=await bot.get_chat_member(chat_id, user_id)
-        return member.status in ("creator","administrator")
-    except Exception:
-        return False
+    """Every current Telegram admin can manage this group's settings.
+
+    owner_id is historical metadata, never an exclusive permission grant.
+    Recheck membership on every callback so demoted admins lose access.
+    """
+    return bool(isinstance(chat_id, int) and chat_id < 0 and user_id
+                and await is_group_admin(chat_id, user_id))
 
 
 def mark(v):
@@ -890,7 +886,7 @@ async def send_settings_home(user_id, chat_id, edit_message=None, ephemeral=Fals
         chat=await bot.get_chat(chat_id); title=chat.title or str(chat_id)
     except Exception:
         title=str(chat_id)
-    text=f"<b>{title}</b>\n{stx(lang,'title')}"
+    text=f"<b>{esc(title)}</b>\n{stx(lang,'title')}"
     if edit_message:
         await safe_edit_message(edit_message,text,settings_home_keyboard(chat_id),parse_mode="HTML")
     elif ephemeral:
@@ -930,14 +926,11 @@ async def settings_command(message: Message):
         await localized_message_answer(message, "⚠️ /settings нужно открыть из группы, чтобы настройки были привязаны именно к ней.")
         return
     chat_id=message.chat.id
-    if not await is_settings_admin(chat_id,message.from_user.id):
+    if not message.from_user or not await is_settings_admin(chat_id,message.from_user.id):
         await localized_message_answer(message, "❌ Настройки доступны только владельцу/администратору группы.")
         return
     cfg=get_chat_settings(chat_id)
     await ensure_language_pack(cfg.get("language", "ru"))
-    if not cfg.get("owner_id"):
-        cfg["owner_id"]=message.from_user.id
-        await save_chat_settings(chat_id)
     try:
         params = message.as_ephemeral_message_parameters() or EphemeralMessageParameters(receiver_user_id=message.from_user.id)
         await send_settings_home(message.from_user.id, chat_id, ephemeral=True, ephemeral_params=params)
@@ -957,7 +950,10 @@ async def settings_callbacks(callback: CallbackQuery):
         chat_id=int(parts[-1])
     except Exception:
         await localized_callback_answer(callback, "Ошибка настроек",show_alert=True); return
-    if not await is_settings_admin(chat_id,callback.from_user.id):
+    origin = getattr(getattr(callback, "message", None), "chat", None)
+    if chat_id >= 0 or (origin and origin.type in ("group", "supergroup") and origin.id != chat_id):
+        await localized_callback_answer(callback, "❌ Настройки относятся к другой группе.", show_alert=True); return
+    if not callback.from_user or not await is_settings_admin(chat_id,callback.from_user.id):
         await localized_callback_answer(callback, "Нет доступа",show_alert=True); return
     cfg=get_chat_settings(chat_id); lang=cfg.get("language","ru")
     arity={"home":3,"roles":3,"role":4,"doncheck":3,"timings":3,"timing":4,"settime":5,
@@ -968,6 +964,7 @@ async def settings_callbacks(callback: CallbackQuery):
     if valid and action=="settime":
         allowed=[v for v,_ in LEAVE_OPTIONS] if parts[2]=="leave_limit" else TIMING_OPTIONS.get(parts[2],[])
         valid=parts[3].isdigit() and int(parts[3]) in allowed
+    if valid and action=="bool":valid=parts[2] in BOOL_DESCRIPTIONS and parts[3] in ("mute","misc","roles")
     if valid and action=="setbool":
         key=parts[2]
         valid=parts[3] in ("0","1") and (key in BOOL_DESCRIPTIONS or (key.startswith("role.") and key[5:] in ROLE_SETTINGS_UI_ORDER))
@@ -6556,7 +6553,7 @@ class NightSilenceMiddleware(BaseMiddleware):
                 # Management commands must reach their handlers even at night.
                 # This does not permit ordinary messages to bypass night silence.
                 command = ((event.text or "").split(maxsplit=1) or [""])[0].split("@", 1)[0].lower()
-                if command in ("/leave", "/quit", "/exit", "/cancel", "/stop", "/id", "/next"):
+                if command in ("/leave", "/quit", "/exit", "/cancel", "/stop", "/id", "/next", "/settings"):
                     return await handler(event, data)
                 # Delete ANY user message: text, /commands, stickers, GIFs,
                 # photos, voice, video, files, polls, etc.
