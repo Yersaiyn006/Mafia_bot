@@ -163,6 +163,10 @@ class Runtime:
                  'ru':'⚠️ Партия отменена из-за технического сбоя или перезапуска. Победители не назначены. Можно открыть новую регистрацию через /game.',
                  'kk':'⚠️ Техникалық ақау не қайта іске қосылу салдарынан ойын тоқтатылды. Жеңімпаз анықталмады. Жаңа тіркелу: /game.',
                  'en':'⚠️ The game was cancelled after an interruption. No winners were assigned. Start a new registration with /game.'}
+                if game.get('cancelled_by_user'):
+                    notice={'ru':'❌ Игра остановлена.', 'kk':'❌ Ойын тоқтатылды.', 'en':'❌ Game cancelled.'}
+                if failed:
+                    notice={k:v+' '+{'ru':'Восстановление прав ещё выполняется.', 'kk':'Құқықтарды қалпына келтіру жалғасуда.', 'en':'Permission restoration is still pending.'}[k] for k,v in notice.items()}
                 if game.get('result_committed'):
                     notice={'ru':'⚠️ После завершения партии произошёл технический сбой. Результат и награды сохранены; ограничения снимаются.',
                             'kk':'⚠️ Ойыннан кейін техникалық ақау болды. Нәтиже мен марапаттар сақталды; шектеулер алынады.',
