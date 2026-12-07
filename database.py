@@ -17,10 +17,14 @@ async def init_db():
     if not DATABASE_URL:
         raise RuntimeError("DATABASE_URL не найден")
 
+    # Облачные Postgres (Render, Neon, Railway и т.п.) требуют SSL.
+    use_ssl = "require" if ("localhost" not in DATABASE_URL and "127.0.0.1" not in DATABASE_URL) else None
+
     _pool = await asyncpg.create_pool(
         DATABASE_URL,
         min_size=1,
         max_size=10,
+        ssl=use_ssl,
         timeout=15,
         command_timeout=15
     )

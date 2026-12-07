@@ -1,20 +1,13 @@
-"""Owner security and persistent group rental; no game outcome changes."""
+"""Persistent group rental and per-user request serialization."""
 import asyncio
-import html
-import time
 from functools import wraps
 from aiogram import BaseMiddleware
 from aiogram.filters import Command
-from aiogram.types import Message, CallbackQuery, BotCommand, BotCommandScopeChat, PreCheckoutQuery
+from aiogram.types import Message, CallbackQuery, PreCheckoutQuery
 from database import get_pool
 
-OWNER_ID = 7632721733
 RENT_COST = 12
 ECONOMY_LOCK = asyncio.Lock()
-
-
-def owner_only_id(uid):
-    return uid == OWNER_ID
 
 
 def telegram_id(raw):
@@ -46,9 +39,6 @@ async def ensure_tables():
             chat_id BIGINT NOT NULL, amount BIGINT NOT NULL CHECK(amount > 0),
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             PRIMARY KEY(user_id, request_key));
-          CREATE TABLE IF NOT EXISTS mafia_bans (
-            user_id BIGINT PRIMARY KEY, banned_by BIGINT NOT NULL,
-            banned_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
           CREATE TABLE IF NOT EXISTS mafia_rentals (
             chat_id BIGINT PRIMARY KEY, expires_at TIMESTAMPTZ NOT NULL);
           CREATE TABLE IF NOT EXISTS mafia_rental_payments (
@@ -56,25 +46,6 @@ async def ensure_tables():
             paid_by BIGINT NOT NULL, cost INTEGER NOT NULL,
             expires_at TIMESTAMPTZ NOT NULL, PRIMARY KEY(chat_id, request_id));
         ''')
-
-
-async def is_banned(uid):
-    if owner_only_id(uid):
-        return False
-    pool = await get_pool()
-    async with pool.acquire() as c:
-        return bool(await c.fetchval('SELECT EXISTS(SELECT 1 FROM mafia_bans WHERE user_id=$1)', uid))
-
-
-async def set_ban(uid, banned):
-    if owner_only_id(uid):
-        raise ValueError('Владельца заблокировать нельзя.')
-    pool = await get_pool()
-    async with pool.acquire() as c:
-        if banned:
-            await c.execute('INSERT INTO mafia_bans(user_id,banned_by) VALUES($1,$2) ON CONFLICT DO NOTHING', uid, OWNER_ID)
-        else:
-            await c.execute('DELETE FROM mafia_bans WHERE user_id=$1', uid)
 
 
 async def rental_active(chat_id):
@@ -106,19 +77,10 @@ async def purchase_rental(chat_id, uid, request_id):
 class AccessMiddleware(BaseMiddleware):
     def __init__(self, app):
         self.app = app
-        self.issue_times = {}
         self.user_locks = {}
 
     async def __call__(self, handler, event, data):
         user = getattr(event, 'from_user', None)
-        if user and await is_banned(user.id):
-            if isinstance(event, CallbackQuery):
-                await event.answer('🚫 Доступ к боту заблокирован.', show_alert=True)
-            elif isinstance(event, PreCheckoutQuery):
-                await event.answer(ok=False, error_message='Доступ к боту заблокирован.')
-            elif isinstance(event, Message) and event.chat.type == 'private':
-                await event.answer('🚫 Доступ к боту заблокирован.')
-            return
         if user:
             lock = self.user_locks.setdefault(user.id, asyncio.Lock())
             async with lock:
@@ -136,77 +98,12 @@ def install(app):
         lang = app.get_lang(message.from_user.id) if message.chat.type == 'private' else app.get_chat_settings(message.chat.id)['language']
         await message.answer(await app.auto_translate(text, lang))
 
-    def owner_handler(fn):
-        @wraps(fn)
-        async def guard(message):
-            if not message.from_user or not owner_only_id(message.from_user.id):
-                await reply(message, '❌ Команда доступна только владельцу бота.')
-                return
-            try:
-                await fn(message)
-            except ValueError as exc:
-                await reply(message, str(exc))
-        return guard
-
-    @app.dp.message(Command('givepf', 'giveme'))
-    @owner_handler
-    async def grant(message):
-        parts = message.text.split()
-        command = parts[0].split('@')[0]
-        if len(parts) != (2 if command == '/giveme' else 3):
-            raise ValueError('Формат: /givepf количество ID или /giveme количество')
-        amount = positive_number(parts[1])
-        uid = OWNER_ID if command == '/giveme' else telegram_id(parts[2])
-        balance = await app.safe_economy.grant(app,uid,amount,f"{message.chat.id}:{message.message_id}")
-        await reply(message, f'✅ Начислено {amount} 💎 пользователю {uid}. Баланс: {balance}.')
-
-
-    @app.dp.message(Command('ban', 'rban'))
-    @owner_handler
-    async def ban(message):
-        parts = message.text.split()
-        if len(parts) != 2:
-            raise ValueError('Формат: /ban ID или /rban ID')
-        uid = telegram_id(parts[1])
-        banned = parts[0].split('@')[0] == '/ban'
-        await set_ban(uid, banned)
-        await reply(message, f'✅ {uid}: ' + ('заблокирован.' if banned else 'разблокирован.'))
-
-    @app.dp.message(Command('issue'))
-    async def issue(message):
-        parts = message.text.split(maxsplit=1)
-        if len(parts) != 2 or not parts[1].strip():
-            await reply(message, 'Формат: /issue текст обращения')
-            return
-        uid = message.from_user.id
-        if time.monotonic() - middleware.issue_times.get(uid, -60) < 60:
-            await reply(message, 'Подожди минуту перед следующим обращением.')
-            return
-        middleware.issue_times[uid] = time.monotonic()
-        user = message.from_user
-        text = f'📩 Обращение от <a href="tg://user?id={uid}">{html.escape(user.full_name)}</a> (ID {uid})\n\n{html.escape(parts[1][:2500])}'
-        try:
-            await app.bot.send_message(OWNER_ID, text, parse_mode='HTML')
-        except Exception:
-            middleware.issue_times.pop(uid, None)
-            await reply(message, '❌ Обращение не отправлено. Повтори позже.')
-            return
-        await reply(message, '✅ Обращение отправлено владельцу.')
-
     @app.dp.message(Command('prolong'))
     async def prolong(message):
         if message.chat.type not in ('group', 'supergroup'):
             await reply(message, 'Используй /prolong в группе: 30 дней за 12 💎 из баланса чата.')
             return
-        if not owner_only_id(message.from_user.id) and not await app.is_group_admin(message.chat.id, message.from_user.id):
+        if not await app.is_group_admin(message.chat.id, message.from_user.id):
             await reply(message, '❌ Продлить аренду может администратор группы.')
             return
         await app.admin_ui.rental_card(app, message.chat.id)
-
-
-
-async def publish_owner_menu(bot, commands):
-    private = list(commands) + [BotCommand(command=k, description=v) for k,v in (
-        ('givepf','Выдать кристаллы: количество ID'), ('giveme','Выдать кристаллы себе'),
-        ('ban','Заблокировать ID'), ('rban','Разблокировать ID'))]
-    await bot.set_my_commands(private, scope=BotCommandScopeChat(chat_id=OWNER_ID))

@@ -171,7 +171,7 @@ def install(app):
         try:
             cid=int(callback.data.split(':')[2])
             if not callback.message or callback.message.chat.id!=cid or cid>=0:raise ValueError('Invalid group')
-            if not owner.owner_only_id(callback.from_user.id) and not await app.is_group_admin(cid,callback.from_user.id):
+            if not await app.is_group_admin(cid,callback.from_user.id):
                 await callback.answer('❌ Только администратор группы.',show_alert=True);return
             if await app.get_chat_diamonds(cid)<owner.RENT_COST:
                 lang=app.get_chat_settings(cid)['language'];balance=await app.get_chat_diamonds(cid)

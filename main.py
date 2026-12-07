@@ -36,7 +36,6 @@ from dotenv import load_dotenv
 from aiohttp import web, ClientSession
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from database import init_db, close_db, get_pool, create_tables
-from admin_bridge import ensure_admin_bridge_tables, queue_role_snapshots, queue_night_event
 from aiogram.types import FSInputFile
 
 
@@ -1251,8 +1250,6 @@ async def notify_next_game_subscribers(chat_id, chat_title):
         uid = row["user_id"]
         if games.get(chat_id) is not game or game.get("started") or game.get("phase") != "lobby":
             break
-        if await owner.is_banned(uid):
-            continue
         try:
             await bot.send_message(uid, text, parse_mode="HTML", reply_markup=builder.as_markup(), disable_web_page_preview=True)
         except Exception as exc:
@@ -2253,7 +2250,7 @@ async def cancel_game(callback: CallbackQuery):
 
     game = games[chat_id]
 
-    can_cancel = owner.owner_only_id(callback.from_user.id) or callback.from_user.id == game["creator_id"]
+    can_cancel = callback.from_user.id == game["creator_id"]
     if game_cfg(game).get("moderator_features", True):
         can_cancel = can_cancel or await is_group_admin(chat_id, callback.from_user.id)
     if not can_cancel:
@@ -3499,7 +3496,7 @@ async def successful_payment_handler(message: Message):
         await safe_economy.credit_payment(sys.modules[__name__],message.from_user.id,message.from_user.full_name,message.successful_payment)
     except ValueError:
         logging.getLogger("mafia.runtime").exception("Payment validation failed: user=%s",message.from_user.id)
-        await localized_message_answer(message,"❌ Не удалось подтвердить платёж. Напиши владельцу через /issue.")
+        await localized_message_answer(message,"❌ Не удалось подтвердить платёж. Обратись в поддержку.")
         return
     await localized_message_answer(message,profile_text(message.from_user.id),reply_markup=profile_keyboard(message.from_user.id),parse_mode="HTML")
 
@@ -3724,15 +3721,6 @@ async def close_vote_reactions(chat_id, game):
         except Exception as exc:
             print(f"[CLOSE REACTIONS] {exc!r}")
 
-async def report_private_night_event(game, chat_id, actor_id, action, targets=(), event_key="choice", mode=None):
-    """Admin-only diagnostics must never interrupt a player's game action."""
-    try:
-        await asyncio.wait_for(
-            queue_night_event(game, chat_id, actor_id, action, targets, event_key, mode),
-            timeout=3.0,
-        )
-    except Exception as exc:
-        print(f"[ADMIN NIGHT EVENT] chat={chat_id} actor={actor_id}: {type(exc).__name__}: {exc}", flush=True)
 
 
 # =========================================================
@@ -3785,10 +3773,6 @@ async def start_real_game(chat_id):
     if not await owner.rental_active(chat_id):
         await admin_ui.rental_card(sys.modules[__name__], chat_id)
         return
-    for uid in list(game["players"]):
-        if await owner.is_banned(uid):
-            del game["players"][uid]
-
     ok, missing = await bot_game_admin_check(chat_id)
     if not ok:
         await send_localized_message(chat_id, admin_required_text(missing))
@@ -3891,20 +3875,6 @@ async def start_real_game(chat_id):
     game["night_death_sources"] = {}
     game["journalist_reports"] = []
     game["lawyer_protect_target"] = None
-
-    # Send a private snapshot ONLY to opted-in allowlisted admins in this game.
-    # This does not change the game, and the separate bot need not join the group.
-    try:
-        chat_info = await bot.get_chat(chat_id)
-        group_title = getattr(chat_info, "title", None) or str(chat_id)
-        game["admin_group_title"] = group_title
-        role_labels = {
-            pid: role_name(player.get("role"), game_lang(game))
-            for pid, player in game["players"].items()
-        }
-        await queue_role_snapshots(game, chat_id, group_title, BOT_USERNAME, role_labels)
-    except Exception as exc:
-        print(f"[ADMIN ROLE BRIDGE] chat={chat_id}: {type(exc).__name__}")
 
     await cleanup_registration_messages(chat_id, game)
     # One permanent game-start card. No extra "Игра начинается" message and no
@@ -4332,21 +4302,6 @@ async def night_timeout(chat_id, round_id, seconds):
             return
         game["night_closing"] = True
 
-        # Report missing choices without changing the night resolution rules.
-        missed = [
-            (action, actor_id)
-            for action in NIGHT_ACTION_ORDER
-            for actor_id in expected_actors(game, action)
-            if actor_id not in game["night_actions"].get(action, {})
-        ]
-        if missed:
-            await run_limited(
-                missed,
-                lambda item: report_private_night_event(
-                    game, chat_id, item[1], item[0], (), "timeout"
-                ),
-            )
-
         # The Mafia/Don announcement is deliberately the last night-role notice.
         if game["night_actions"]["mafia"] and any(
             target is not None for target in game["night_actions"]["mafia"].values()
@@ -4470,7 +4425,6 @@ async def detective_mode_action(callback: CallbackQuery):
         return
     await fast_ack(callback, "Режим выбран")
     game["detective_modes"][user_id] = mode
-    await report_private_night_event(game, game_chat_id, user_id, "detective", (), "detective_mode", mode)
     targets = action_targets(game, "detective", user_id)
     prompt = "Кого проверить?" if mode == "check" else "В кого выстрелить?"
     new_question = f"🕵🏻 КОМИССАР КАТТАНИ\n\n{prompt}"
@@ -4543,7 +4497,6 @@ async def night_action(callback: CallbackQuery):
         game["night_actions"][action][user_id] = None
         # Explicitly pressing Skip is participation, not being AFK.
         mark_player_active(game, user_id)
-        await report_private_night_event(game, game_chat_id, user_id, action, (), "skip")
         complete_phase_prompt(game, callback.message)
         game.get("journalist_first", {}).pop(user_id, None)
         await safe_edit_message(callback.message, "🚫 Действие пропущено.")
@@ -4575,7 +4528,6 @@ async def night_action(callback: CallbackQuery):
         if first is None:
             await fast_ack(callback, "Выбран первый игрок")
             game["journalist_first"][user_id] = target_id
-            await report_private_night_event(game, game_chat_id, user_id, action, (target_id,), "journalist_first")
             second_targets = [
                 p for p in action_targets(game, "journalist", user_id)
                 if get_player_id(game, p) != target_id
@@ -4590,7 +4542,6 @@ async def night_action(callback: CallbackQuery):
             return
         await fast_ack(callback, "✅ Выбор принят")
         game["night_actions"]["journalist"][user_id] = (first, target_id)
-        await report_private_night_event(game, game_chat_id, user_id, action, (first, target_id))
         mark_player_active(game, user_id)
         complete_phase_prompt(game, callback.message)
         runtime.phase_notification(game_chat_id, announce_night_action(game_chat_id, game, "journalist"))
@@ -4605,10 +4556,6 @@ async def night_action(callback: CallbackQuery):
         await localized_callback_answer(callback, "❌ Действие уже принято.", show_alert=True)
         return
     game["night_actions"][action][user_id] = target_id
-    await report_private_night_event(
-        game, game_chat_id, user_id, action, (target_id,),
-        mode=game.get("detective_modes", {}).get(user_id) if action == "detective" else None,
-    )
     mark_player_active(game, user_id)
     complete_phase_prompt(game, callback.message)
     if action != "mafia":
@@ -5147,11 +5094,6 @@ async def resolve_night(chat_id):
 
     game["night_deaths"] = killed_this_night
     game["night_death_sources"] = death_sources
-    await report_private_night_event(
-        game, chat_id, 0, "night_result",
-        tuple(pid for p in killed_this_night if (pid := get_player_id(game, p)) is not None),
-        event_key="result",
-    )
 
     for dead in killed_this_night:
         dead_id = get_player_id(game, dead)
@@ -6245,7 +6187,7 @@ async def stop_game_command(message: Message):
     if not game:
         await localized_message_answer(message, "❌ Активной игры нет.")
         return
-    can_cancel = owner.owner_only_id(message.from_user.id) or message.from_user.id == game["creator_id"]
+    can_cancel = message.from_user.id == game["creator_id"]
     if game_cfg(game).get("moderator_features", True):
         can_cancel = can_cancel or await is_group_admin(message.chat.id, message.from_user.id)
     if not can_cancel:
@@ -6744,7 +6686,6 @@ async def register_bot_commands():
         BotCommand(command="id", description="Узнать свой Telegram ID"),
         BotCommand(command="shop", description="Магазин"),
         BotCommand(command="leave", description="Выйти из своей игры"),
-        BotCommand(command="issue", description="Обращение разработчику"),
     ]
     group_commands = [
         BotCommand(command="game", description="запустить новую игру (регистрация)"),
@@ -6764,7 +6705,6 @@ async def register_bot_commands():
         BotCommand(command="help", description="помощь"),
     ]
     await bot.set_my_commands(private_commands, scope=BotCommandScopeDefault())
-    await owner.publish_owner_menu(bot, private_commands)
     await bot.set_my_commands(group_commands, scope=BotCommandScopeAllGroupChats())
 
 
@@ -6780,7 +6720,6 @@ async def initialize_bot():
     await runtime.ensure_tables()
     await safe_economy.ensure_tables()
     runtime.enabled = True
-    await ensure_admin_bridge_tables()
     await load_users_from_db()
     await load_group_settings()
 

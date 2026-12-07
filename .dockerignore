@@ -1,0 +1,9 @@
+.venv
+__pycache__
+*.pyc
+.env
+.git
+*.md
+test_db.py
+check_users.py
+verify_true_mafia_static.py
